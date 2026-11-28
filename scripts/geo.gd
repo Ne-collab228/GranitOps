@@ -240,6 +240,8 @@ func finish(parent: Node3D, node_name := "geo") -> MeshInstance3D:
 	mi.name = node_name
 	mi.mesh = mesh
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# склеенный район: Level.apply_quality ограничивает дальность видимости на низком/среднем
+	mi.set_meta("geo_district", true)
 	parent.add_child(mi)
 	if cast_shadows:
 		shadow_proxies(parent, node_name, mesh)

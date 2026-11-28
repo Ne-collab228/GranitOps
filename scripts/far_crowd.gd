@@ -62,9 +62,27 @@ static func bake(src: ArrayMesh, sk: Skeleton3D, skin: Skin) -> ArrayMesh:
 	out[Mesh.ARRAY_NORMAL] = on
 	out[Mesh.ARRAY_TEX_UV] = arr[Mesh.ARRAY_TEX_UV]
 	out[Mesh.ARRAY_INDEX] = arr[Mesh.ARRAY_INDEX]
+	# Дальний солдат — 10–20 px, а LOD 1 скелетного меша ~2 тыс. треугольников: толпа из 30 солдат давала
+	# 50–70 тыс. треугольников (замер 2.0). Упрощаем один раз (meshoptimizer) до ~30% треугольников.
+	var idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+	if idx.size() > 600:
+		var im := ImporterMesh.new()
+		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, out)
+		im.generate_lods(25.0, 60.0, [])
+		var best := idx
+		for li in im.get_surface_lod_count(0):
+			var li_idx := im.get_surface_lod_indices(0, li)
+			if li_idx.size() >= 3 and li_idx.size() < best.size() and li_idx.size() >= idx.size() * 0.2:
+				best = li_idx
+		out[Mesh.ARRAY_INDEX] = best
+		if verbose_bake:
+			print("FarCrowd: треугольников %d -> %d" % [idx.size() / 3, best.size() / 3])
 	var m := ArrayMesh.new()
 	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, out)
 	return m
+
+
+static var verbose_bake := "--prof" in OS.get_cmdline_user_args() or "--drawdump" in OS.get_cmdline_user_args()
 
 
 func _process(_delta: float) -> void:

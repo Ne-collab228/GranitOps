@@ -41,6 +41,8 @@ var env: Environment
 var sun: DirectionalLight3D
 var nav_ready := false
 var veg_nodes: Array = []
+var _districts: Array[Node] = []
+const DISTRICT_FAR := 520.0
 ## [узел, базовая дальность видимости] — дальность умножается на настройку «draw»
 var veg_ranges: Array = []
 var terrain_mat: ShaderMaterial
@@ -286,7 +288,7 @@ func gpos(x: float, z: float, lift := 0.0) -> Vector3:
 ## Ключ кэша рельефа: параметры + высоты и цвета в 81 точке + дороги и площадки.
 ## Любая правка рельефа/дорог/площадок меняет ключ — кэш пересчитается сам.
 func terrain_key() -> String:
-	var parts := PackedStringArray([map_key, terrain_ver, str(size), str(cell), str(chunk), str(far_step()), "o4", str(outer_half), str(outer_cell), str(roads), str(pads)])
+	var parts := PackedStringArray([map_key, terrain_ver, str(size), str(cell), str(chunk), str(far_step()), "o7", str(outer_half), str(outer_cell), str(roads), str(pads)])
 	for iz in 9:
 		for ix in 9:
 			var x := -size * 0.5 + size * (ix + 0.37) / 9.0
@@ -371,7 +373,7 @@ func _instance_terrain() -> void:
 		omi.mesh = m
 		omi.material_override = terrain_mat
 		omi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		omi.name = "terrain_outer"
+		omi.name = "terrain_outer_%d" % tdata.outer.find(m)
 		add_child(omi)
 
 
@@ -583,7 +585,7 @@ func _chunk_shape(x0: int, z0: int) -> ConcavePolygonShape3D:
 	return shape
 
 
-## Дальние горы вокруг подробной сетки: та же функция высоты, ячейка outer_cell, 4 куска по сторонам света.
+## Дальние горы вокруг подробной сетки: та же функция высоты, ячейка outer_cell, куски сеткой 4x4 с LOD.
 func _outer_meshes() -> Array[ArrayMesh]:
 	var half := size * 0.5
 	var cnt := int(round(outer_half * 2.0 / outer_cell))
@@ -601,7 +603,9 @@ func _outer_meshes() -> Array[ArrayMesh]:
 			# ячейки внутри подробной сетки пропускаем
 			if absf(cx) < half and absf(cz) < half:
 				continue
-			var gk := int(floor((atan2(cz, cx) + PI) / TAU * 4.0)) % 4
+			# куски сеткой 4x4 (раньше — 4 сектора): LOD выбирается по расстоянию до коробки куска, а коробка сектора
+			# доходит до игровой зоны — дальние горы всегда рисовались в полной детализации
+			var gk := clampi(int((cx + outer_half) / (outer_half * 2.0) * 4.0), 0, 3) + 4 * clampi(int((cz + outer_half) / (outer_half * 2.0) * 4.0), 0, 3)
 			if not groups.has(gk):
 				groups[gk] = [PackedVector3Array(), PackedVector3Array(), PackedColorArray()]
 			# Packed-массивы копируются при чтении из Array — копим в локальные и кладём обратно
@@ -633,9 +637,16 @@ func _outer_meshes() -> Array[ArrayMesh]:
 		arrays[Mesh.ARRAY_VERTEX] = g[0]
 		arrays[Mesh.ARRAY_NORMAL] = g[1]
 		arrays[Mesh.ARRAY_COLOR] = g[2]
-		var mesh := ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		out.append(mesh)
+		# Дальние горы — сплошная сетка с ячейкой outer_cell до горизонта (Аэродром: 4 куска, ~110 тыс. треугольников
+		# в кадре на любом пресете, замер 2.0). Индексируем и строим LOD (meshoptimizer): дальше движок берёт
+		# упрощённые уровни по mesh_lod_threshold. Хранится в кэше рельефа (ключ «o7»).
+		var st := SurfaceTool.new()
+		st.create_from_arrays(arrays)
+		st.index()
+		var im := ImporterMesh.new()
+		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, st.commit_to_arrays())
+		im.generate_lods(25.0, 60.0, [])
+		out.append(im.get_mesh())
 	return out
 
 
@@ -740,6 +751,23 @@ func apply_quality() -> void:
 		if v.size() > 2:
 			# дальний LOD деревьев: начало совпадает с концом ближнего
 			(v[0] as GeometryInstance3D).visibility_range_begin = float(v[2]) * dk
+	# Склеенные районы (Geo.finish) рисуются целиком с любого расстояния, а LOD для коробок не строится (meshoptimizer
+	# их не упрощает): деревня/база — 30–70 тыс. треугольников даже у горизонта (замер 2.0). На низком/среднем район,
+	# весь дальше ~520 м (противники дальше 320 м не рисуются вовсе), скрывается. Дальность — до центра коробки.
+	if _districts.is_empty():
+		for n in find_children("*", "MeshInstance3D", true, false):
+			if n.has_meta("geo_district"):
+				_districts.append(n)
+	for mi in _districts:
+		if not is_instance_valid(mi):
+			continue
+		var gi := mi as MeshInstance3D
+		if int(d.quality) >= 2:
+			gi.visibility_range_end = 0.0
+		else:
+			var half_diag := gi.get_aabb().size.length() * 0.5
+			gi.visibility_range_end = (DISTRICT_FAR + half_diag) * float(d.draw) / 0.8
+			gi.visibility_range_end_margin = 30.0
 	for c in _props_root.get_children():
 		var mis: Array = Mats.mesh_instances(c)
 		var sz := 0.0

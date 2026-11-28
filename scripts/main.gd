@@ -1199,6 +1199,11 @@ func _bench() -> void:
 		return
 	if "--noshadow" in OS.get_cmdline_user_args():
 		level.sun.shadow_enabled = false
+	for a in OS.get_cmdline_user_args():
+		# --lod=N — принудительный порог LOD (проверка, работает ли LOD мешей в этом рендере)
+		if a.begins_with("--lod="):
+			get_viewport().mesh_lod_threshold = float(a.substr(6))
+			print("BENCH порог LOD = ", get_viewport().mesh_lod_threshold)
 	if "--nohud" in OS.get_cmdline_user_args():
 		hud.visible = false
 	for a in OS.get_cmdline_user_args():
@@ -1208,8 +1213,11 @@ func _bench() -> void:
 				var nd = hud.get(part)
 				if nd is CanvasItem:
 					(nd as CanvasItem).visible = false
+	# бессмертие сразу: с --only первая точка может оказаться среди врагов (игрок погибал до замера)
+	p.hp = 100000.0
 	for v in views:
 		var at: Vector3 = v[1]
+		p.hp = 100000.0
 		p.global_position = _test_hop(at)
 		p.velocity = Vector3.ZERO
 		_aim(p, v[2] + Vector3(0, level.ground(v[2].x, v[2].z), 0))
@@ -1262,6 +1270,19 @@ func _tri_split(tag: String, at: Vector3, look: Vector3) -> void:
 		if n is GeometryInstance3D and (n as GeometryInstance3D).visible:
 			var psc: Script = n.get_parent().get_script()
 			var key := String(n.name).rstrip("0123456789_@").left(20) + " <" + (psc.resource_path.get_file() if psc else String(n.get_parent().name).rstrip("0123456789_@").left(14)) + ">"
+			if String(n.name).begins_with("@"):
+				# безымянные: различаем по текстуре/шейдеру первого материала и режиму тени
+				var gi := n as GeometryInstance3D
+				var m0: Material = gi.material_override
+				var msh: Mesh = (gi as MeshInstance3D).mesh if gi is MeshInstance3D else ((gi as MultiMeshInstance3D).multimesh.mesh if gi is MultiMeshInstance3D and (gi as MultiMeshInstance3D).multimesh else null)
+				if m0 == null and msh and msh.get_surface_count() > 0:
+					m0 = msh.surface_get_material(0)
+				var tx := "?"
+				if m0 is BaseMaterial3D and (m0 as BaseMaterial3D).albedo_texture:
+					tx = (m0 as BaseMaterial3D).albedo_texture.resource_path.get_file().left(16)
+				elif m0 is ShaderMaterial:
+					tx = "sh:" + (m0 as ShaderMaterial).shader.resource_path.get_file().left(12)
+				key += " [%s%s]" % [tx, " тень" if gi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY else ""]
 			if not groups.has(key):
 				groups[key] = []
 			(groups[key] as Array).append(n)
@@ -1281,7 +1302,7 @@ func _tri_split(tag: String, at: Vector3, look: Vector3) -> void:
 	level.sun.shadow_enabled = sh
 	print("TRISPLIT %s: всего %dk, тени %dk" % [tag, int(base / 1000.0), int((base - nos) / 1000.0)])
 	for r in res.slice(0, 18):
-		print("  %-48s узлов=%4d  %6dk" % [r[0], r[2], int(r[1] / 1000.0)])
+		print("  %-64s узлов=%4d  %6dk" % [r[0], r[2], int(r[1] / 1000.0)])
 
 
 # ------------------------------------------------------------------ тест утечки памяти (кнопка в настройках)

@@ -6,10 +6,10 @@ signal changed
 const PATH := "user://settings.cfg"
 const OVERRIDE := "user://override.cfg"
 
-const VERSION := 5
+const VERSION := 6
 const PRESETS := [
-	{"name": "Низкое", "scale": 0.9, "shadows": 1, "aa": 1, "glow": false, "normal_maps": false, "veg": 0, "ssao": false, "draw": 0.8, "lod": 3.0},
-	{"name": "Среднее", "scale": 1.0, "shadows": 2, "aa": 1, "glow": false, "normal_maps": true, "veg": 1, "ssao": false, "draw": 0.9, "lod": 2.0},
+	{"name": "Низкое", "scale": 0.9, "shadows": 1, "aa": 1, "glow": false, "normal_maps": false, "veg": 0, "ssao": false, "draw": 0.8, "lod": 6.0},
+	{"name": "Среднее", "scale": 1.0, "shadows": 2, "aa": 1, "glow": false, "normal_maps": true, "veg": 1, "ssao": false, "draw": 0.9, "lod": 3.5},
 	{"name": "Высокое", "scale": 1.0, "shadows": 3, "aa": 1, "glow": true, "normal_maps": true, "veg": 2, "ssao": false, "draw": 1.0, "lod": 1.0},
 	{"name": "Ультра", "scale": 1.0, "shadows": 4, "aa": 1, "glow": true, "normal_maps": true, "veg": 2, "ssao": true, "draw": 1.0, "lod": 1.0},
 ]
@@ -79,6 +79,11 @@ func _enter_tree() -> void:
 		if int(data.ver) < 5:
 			# новые пресеты рендерят чётче (низкое 0.9, среднее 1.0) — не ниже значения своего пресета
 			data.scale = maxf(float(data.scale), float(PRESETS[clampi(int(data.quality), 0, 3)].scale))
+		if int(data.ver) < 6:
+			# журнал 2.0: 300–500 тыс. треугольников даже на низком — агрессивнее LOD моделей на низком/среднем
+			var ql := clampi(int(data.quality), 0, 3)
+			if ql <= 1 and float(data.lod) < float(PRESETS[ql].lod):
+				data.lod = PRESETS[ql].lod
 		if int(data.ver) < 4:
 			# MSAA на Mali (GLES3) течёт ~0.8 МБ за кадр (тест памяти 1.6) — заменён своим FXAA
 			data.aa = 1
