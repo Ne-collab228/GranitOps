@@ -68,6 +68,12 @@ static func bake(src: ArrayMesh, sk: Skeleton3D, skin: Skin) -> ArrayMesh:
 
 
 func _process(_delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_tick(_delta)
+	Prof.add(Prof.CROWD, Time.get_ticks_usec() - t0_)
+
+
+func _tick(_delta: float) -> void:
 	var cam := get_viewport().get_camera_3d()
 	var lists: Array = [[], [], []]
 	var thr := 1.0e9

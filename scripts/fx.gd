@@ -171,6 +171,12 @@ func light(pos: Vector3, energy: float, rng: float, time: float) -> void:
 
 
 func _process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_tick(delta)
+	Prof.add(Prof.FX, Time.get_ticks_usec() - t0_)
+
+
+func _tick(delta: float) -> void:
 	_time += delta
 	for i in _flashes.size():
 		if _flashes[i].visible and _time > _flash_off[i]:

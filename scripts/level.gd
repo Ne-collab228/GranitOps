@@ -1705,14 +1705,25 @@ func _setup_navigation(bake: bool) -> void:
 	var have := not bake
 	if have:
 		for i in nav_tiles.size():
-			if not ResourceLoader.exists("%s/%d.res" % [dir, i]):
+			if not ResourceLoader.exists("%s/%d.res" % [dir, i]) and not _nav_has_split(dir, i):
 				have = false
 				break
 	if have:
+		var split_now := "--navsplit" in OS.get_cmdline_user_args()
 		for i in nav_tiles.size():
-			var region := NavigationRegion3D.new()
-			region.navigation_mesh = load("%s/%d.res" % [dir, i])
-			add_child(region)
+			if _nav_has_split(dir, i):
+				for k in NAV_SPLIT * NAV_SPLIT:
+					var fn := "%s/%d_%d.res" % [dir, i, k]
+					if ResourceLoader.exists(fn):
+						_add_nav_region(load(fn))
+				continue
+			var nm: NavigationMesh = load("%s/%d.res" % [dir, i])
+			if split_now:
+				# -- --navsplit: разрезать старые куски без перепечки (геометрия та же)
+				_nav_save_split(nm, nav_tiles[i], dir, i)
+				DirAccess.remove_absolute(ProjectSettings.globalize_path("%s/%d.res" % [dir, i]))
+			for sub in _nav_split(nm, nav_tiles[i]):
+				_add_nav_region(sub)
 		nav_ready = true
 		if "--navtest" in OS.get_cmdline_user_args():
 			_nav_selftest()
@@ -1735,10 +1746,9 @@ func _setup_navigation(bake: bool) -> void:
 		_nav_clean(nm)
 		polys += nm.get_polygon_count()
 		if bake:
-			ResourceSaver.save(nm, "%s/%d.res" % [dir, i], ResourceSaver.FLAG_COMPRESS)
-		var region := NavigationRegion3D.new()
-		region.navigation_mesh = nm
-		add_child(region)
+			_nav_save_split(nm, nav_tiles[i], dir, i)
+		for sub in _nav_split(nm, nav_tiles[i]):
+			_add_nav_region(sub)
 		if i % 4 == 3:
 			progress.emit("Навигация %d%%" % (100 * (i + 1) / nav_tiles.size()))
 			await get_tree().process_frame
@@ -1746,6 +1756,91 @@ func _setup_navigation(bake: bool) -> void:
 	nav_ready = true
 	if "--navtest" in OS.get_cmdline_user_args():
 		_nav_selftest()
+
+
+## Каждый кусок навигации режется на NAV_SPLIT x NAV_SPLIT регионов (по центру полигона; общие рёбра — те же
+## вершины, сервер их сшивает). Зачем: запрос пути ищет ближайший полигон к началу и концу перебором полигонов
+## всех включённых регионов, а Enemy.nav_path включает только регионы рядом с отрезком — чем мельче регионы,
+## тем дешевле запрос (Долина: 16 регионов → 256, короткий путь ~5 мс → <0.3 мс на ПК).
+const NAV_SPLIT := 4
+
+
+func _nav_has_split(dir: String, i: int) -> bool:
+	for k in NAV_SPLIT * NAV_SPLIT:
+		if ResourceLoader.exists("%s/%d_%d.res" % [dir, i, k]):
+			return true
+	return false
+
+
+func _add_nav_region(nm: NavigationMesh) -> void:
+	var region := NavigationRegion3D.new()
+	region.navigation_mesh = nm
+	add_child(region)
+
+
+func _nav_save_split(nm: NavigationMesh, tile: AABB, dir: String, i: int) -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	for k in NAV_SPLIT * NAV_SPLIT:
+		var old := "%s/%d_%d.res" % [dir, i, k]
+		if FileAccess.file_exists(old):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(old))
+	var subs := _nav_split(nm, tile, true)
+	for k in subs.size():
+		var sub: NavigationMesh = subs[k]
+		if sub.get_polygon_count() > 0:
+			ResourceSaver.save(sub, "%s/%d_%d.res" % [dir, i, k], ResourceSaver.FLAG_COMPRESS)
+
+
+## keep_empty = true: ровно NAV_SPLIT² сеток (индекс = номер клетки), иначе только непустые.
+func _nav_split(nm: NavigationMesh, tile: AABB, keep_empty := false) -> Array[NavigationMesh]:
+	var verts := nm.vertices
+	var n := NAV_SPLIT
+	var cw := tile.size.x / n
+	var ch := tile.size.z / n
+	var cell_polys: Array = []
+	for k in n * n:
+		cell_polys.append([])
+	for pi in nm.get_polygon_count():
+		var pl := nm.get_polygon(pi)
+		var c := Vector3.ZERO
+		for v in pl:
+			c += verts[v]
+		c /= float(pl.size())
+		var cx := clampi(int((c.x - tile.position.x) / cw), 0, n - 1)
+		var cz := clampi(int((c.z - tile.position.z) / ch), 0, n - 1)
+		(cell_polys[cz * n + cx] as Array).append(pl)
+	var out: Array[NavigationMesh] = []
+	for k in n * n:
+		var list: Array = cell_polys[k]
+		if list.is_empty() and not keep_empty:
+			continue
+		var sub := NavigationMesh.new()
+		sub.cell_size = nm.cell_size
+		sub.cell_height = nm.cell_height
+		sub.agent_radius = nm.agent_radius
+		sub.agent_height = nm.agent_height
+		sub.agent_max_climb = nm.agent_max_climb
+		sub.agent_max_slope = nm.agent_max_slope
+		var remap := {}
+		var sv := PackedVector3Array()
+		var new_polys: Array[PackedInt32Array] = []
+		for pl in list:
+			var np := PackedInt32Array()
+			np.resize((pl as PackedInt32Array).size())
+			for j in (pl as PackedInt32Array).size():
+				var v: int = pl[j]
+				var r: int = remap.get(v, -1)
+				if r < 0:
+					r = sv.size()
+					remap[v] = r
+					sv.append(verts[v])
+				np[j] = r
+			new_polys.append(np)
+		sub.vertices = sv
+		for np in new_polys:
+			sub.add_polygon(np)
+		out.append(sub)
+	return out
 
 
 ## Вершины на сетку (края соседних кусков совпадают точно) и чистка вырожденных полигонов:
@@ -1846,6 +1941,51 @@ func _nav_drop_overlaps(verts: PackedVector3Array, polys: Array[PackedInt32Array
 			if not drop.has(pi):
 				keep.append(polys[pi])
 		polys.assign(keep)
+
+
+## `-- --navbench` (можно --headless): число полигонов и время запросов пути — короткие/длинные/недостижимые,
+## старым способом (map_get_path) и с ограничением поиска (Enemy.nav_path).
+func nav_bench() -> void:
+	var map := get_world_3d().navigation_map
+	for i in 600:
+		await get_tree().physics_frame
+		if NavigationServer3D.map_get_iteration_id(map) > 0 and NavigationServer3D.map_get_closest_point(map, spawn_point) != Vector3.ZERO:
+			break
+	for i in 10:
+		await get_tree().physics_frame
+	var polys := 0
+	for r in NavigationServer3D.map_get_regions(map):
+		var rn: Node = instance_from_id(NavigationServer3D.region_get_owner_id(r)) if NavigationServer3D.region_get_owner_id(r) != 0 else null
+		if rn is NavigationRegion3D:
+			polys += (rn as NavigationRegion3D).navigation_mesh.get_polygon_count()
+	print("NAVBENCH %s: регионов %d, полигонов %d" % [map_key, NavigationServer3D.map_get_regions(map).size(), polys])
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 7
+	var pts := PackedVector3Array()
+	for i in 400:
+		var x := rng.randf_range(nav_aabb.position.x + 20.0, nav_aabb.end.x - 20.0)
+		var z := rng.randf_range(nav_aabb.position.z + 20.0, nav_aabb.end.z - 20.0)
+		pts.append(NavigationServer3D.map_get_closest_point(map, Vector3(x, ground(x, z), z)))
+	for mode in ["кор", "сред", "длин", "мимо"]:
+		for lim in [false, true]:
+			var t := 0
+			var n := 0
+			var worst := 0
+			for i in 120:
+				var a := pts[i]
+				var b: Vector3
+				match mode:
+					"кор": b = a + Vector3(rng.randf_range(-12, 12), 0, rng.randf_range(-12, 12))
+					"сред": b = a + Vector3(rng.randf_range(-60, 60), 0, rng.randf_range(-60, 60))
+					"длин": b = pts[i + 200]
+					_: b = a + Vector3(rng.randf_range(-40, 40), 25.0, rng.randf_range(-40, 40))  # над землёй — недостижимо
+				var t0 := Time.get_ticks_usec()
+				var path: PackedVector3Array = Enemy.nav_path(map, a, b) if lim else NavigationServer3D.map_get_path(map, a, b, true)
+				var dt := Time.get_ticks_usec() - t0
+				t += dt
+				worst = maxi(worst, dt)
+				n += 1 if path.size() >= 2 else 0
+			print("NAVBENCH %s %s: среднее %.2f мс, худшее %.2f мс, найдено %d/120" % [mode, "огранич" if lim else "старый", t / 120000.0, worst / 1000.0, n])
 
 
 ## `-- --navtest`: путь между центрами соседних кусков (через границу) — проверка, что куски сшиты.

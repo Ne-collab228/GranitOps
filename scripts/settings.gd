@@ -167,7 +167,8 @@ func apply() -> void:
 	_ensure_fxaa()
 	vp.mesh_lod_threshold = data.lod
 	if "anisotropic_filtering_level" in vp:
-		vp.set("anisotropic_filtering_level", clampi(data.quality + 2, 2, 4))
+		# анизотропия на Mali-G52 дорогая (каждая выборка рельефа — до 16 текселей): низкое 2x, среднее 4x, высокое 8x, ультра 16x
+		vp.set("anisotropic_filtering_level", clampi(int(data.quality) + 1, 1, 4))
 	# резче текстуры вдали (особенно при масштабе рендера ниже 100%)
 	vp.texture_mipmap_bias = -0.6 if dyn_scale < 0.95 else -0.3
 	var sh: int = clampi(data.shadows, 0, 4)

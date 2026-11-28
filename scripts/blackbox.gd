@@ -189,12 +189,14 @@ func _java_init() -> void:
 
 ## «PSS=…M куча=…M тепло=…» или пусто. Тепловой статус Android: 0 нет, 1 лёгкий, 2 умеренный,
 ## 3 сильный, 4 критический, 5 аварийный, 6 отключение.
-func _android_stats() -> String:
+## full = false: без PSS. Debug.getPss() разбирает /proc/self/smaps — на слабом телефоне это десятки мс
+## (заметный рывок), поэтому PSS читается только в строках журнала (раз в 10 с), а не каждые 2 с.
+func _android_stats(full := true) -> String:
 	if not _java_tried:
 		_java_init()
 	var out := ""
 	if _jdebug:
-		var pss = _jdebug.getPss()
+		var pss = _jdebug.getPss() if full else null
 		var heap = _jdebug.getNativeHeapAllocatedSize()
 		if pss != null:
 			out += " PSS=%dM" % (int(pss) / 1024)
@@ -235,6 +237,13 @@ func _flush(tail := "") -> void:
 
 
 func _process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	Prof.frame()
+	_bb_tick(delta)
+	Prof.add(Prof.BB, Time.get_ticks_usec() - t0_)
+
+
+func _bb_tick(delta: float) -> void:
 	# отправка прошлых журналов — когда игра уже загрузилась и работает (по реальному времени)
 	if not _upload_started and Time.get_ticks_msec() - _start_ms > 8000:
 		_upload_started = true
@@ -271,6 +280,14 @@ func _process(delta: float) -> void:
 		Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0,
 		RenderingServer.viewport_get_measured_render_time_cpu(vrid) + RenderingServer.get_frame_setup_time_cpu(),
 		RenderingServer.viewport_get_measured_render_time_gpu(vrid)]
+	# разбивка времени скриптов по блокам (Prof) — за окно между строками журнала (10 с), с --prof каждые 2 с
+	var prof := ""
+	if Prof.verbose or not _skip_log:
+		prof = " | " + Prof.report()
+		if Prof.verbose:
+			print("PROF fps=%d кадр=%.1f физ=%.1f %s" % [Engine.get_frames_per_second(),
+				Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0,
+				Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0, prof])
 	var aa := "FXAA" if Settings.fxaa_on() else "нет"
 	if get_viewport().msaa_3d != Viewport.MSAA_DISABLED:
 		aa = "MSAA%d" % (2 << (get_viewport().msaa_3d - 1))
@@ -282,7 +299,7 @@ func _process(delta: float) -> void:
 		Performance.get_monitor(Performance.OBJECT_NODE_COUNT),
 		Performance.get_monitor(Performance.OBJECT_COUNT),
 		Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
-		Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME) / 1000, extra + tms + _android_stats()])
+		Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME) / 1000, extra + tms + _android_stats(not _skip_log) + prof])
 	_skip_log = false
 
 

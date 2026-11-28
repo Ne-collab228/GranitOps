@@ -190,6 +190,12 @@ func seat_pos() -> Vector3:
 
 
 func _physics_process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_phys_step(delta)
+	Prof.add(Prof.VEH, Time.get_ticks_usec() - t0_)
+
+
+func _phys_step(delta: float) -> void:
 	if dead:
 		_burn_t -= delta
 		return
@@ -267,10 +273,14 @@ func _ram(_delta: float) -> void:
 	var bb := model.body_aabb
 	var reach := bb.size.z * 0.5 + 0.6
 	var now := Time.get_ticks_msec()
+	# обратное преобразование — одно на кадр, дальние враги отсекаются по расстоянию (было: обращение матрицы на каждого из ~125)
+	var inv := global_transform.affine_inverse()
+	var gp := global_position
+	var r2 := (reach + bb.size.x + 2.0) * (reach + bb.size.x + 2.0)
 	for e in Game.enemies:
-		if not is_instance_valid(e) or not e.alive():
+		if not is_instance_valid(e) or (e as Enemy).global_position.distance_squared_to(gp) > r2 or not e.alive():
 			continue
-		var rel: Vector3 = global_transform.affine_inverse() * (e as Enemy).global_position
+		var rel: Vector3 = inv * (e as Enemy).global_position
 		if absf(rel.x) < bb.size.x * 0.5 + 0.4 and absf(rel.z) < reach and rel.y > -1.0 and rel.y < 2.0:
 			if int(_hit_cool.get(e, 0)) > now:
 				continue
@@ -281,7 +291,7 @@ func _ram(_delta: float) -> void:
 			Sfx.play_at("hit_body", (e as Enemy).global_position + Vector3(0, 1, 0), 0.0, 0.8, 8.0, 80.0)
 	var p: Player = Game.player
 	if p and not p.dead and p.vehicle == null and ai:
-		var rp: Vector3 = global_transform.affine_inverse() * p.global_position
+		var rp: Vector3 = inv * p.global_position
 		if absf(rp.x) < bb.size.x * 0.5 + 0.4 and absf(rp.z) < reach and rp.y > -1.0 and rp.y < 2.0:
 			if int(_hit_cool.get(p, 0)) <= now:
 				_hit_cool[p] = now + 800

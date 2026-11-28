@@ -144,6 +144,12 @@ func show_message(text: String, time := 3.5) -> void:
 
 
 func _process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_tick(delta)
+	Prof.add(Prof.HUD, Time.get_ticks_usec() - t0_)
+
+
+func _tick(delta: float) -> void:
 	hit_t = maxf(0.0, hit_t - delta)
 	dmg_flash = maxf(0.0, dmg_flash - delta * 1.6)
 	message_t = maxf(0.0, message_t - delta)
@@ -334,8 +340,15 @@ func _goal_marks(c: Control, p: Player, mis: Mission) -> void:
 
 
 func draw_hud(c: Control) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_draw_hud_timed(c)
+	Prof.add(Prof.HUD, Time.get_ticks_usec() - t0_)
+
+
+func _draw_hud_timed(c: Control) -> void:
 	var p: Player = Game.player
 	if p == null or not Game.playing and not p.dead:
+		ub.clear_static()
 		return
 	ub.begin(c, font)
 	_draw_hud(c, p)
@@ -492,7 +505,9 @@ func _draw_hud(c: Control, p: Player) -> void:
 	var mis: Mission = Game.mission
 	if mis:
 		if not _dbg_hide.has("list"):
+			ub.static_mode = true
 			_goal_list(c, p, mis)
+			ub.static_mode = false
 		if not map.open and not _dbg_hide.has("marks"):
 			_goal_marks(c, p, mis)
 		for o in mis.objectives:
@@ -521,7 +536,8 @@ func _draw_hud(c: Control, p: Player) -> void:
 		if w.reserve[w.cur] <= int(d.mag):
 			text(c, Vector2(ax2 - 50.0, cy + 72.0), "патроны %d м" % int(ta.length()), 12, blue, HORIZONTAL_ALIGNMENT_CENTER, 100.0)
 
-	# --- здоровье, броня, боезапас (низ по центру)
+	# --- здоровье, броня, боезапас (низ по центру), подсказки и сообщения: надписи меняются редко — неподвижный слой
+	ub.static_mode = true
 	var by := sz.y - 34.0
 	var bx := ctr.x - 250.0
 	ub.draw_rect(Rect2(bx, by, 170.0, 10.0), Color(0, 0, 0, 0.45))
@@ -556,7 +572,8 @@ func _draw_hud(c: Control, p: Player) -> void:
 			ub.draw_rect(Rect2(ctr.x - 90.0, sz.y * 0.64 + 12.0, 180.0, 6.0), Color(0, 0, 0, 0.5))
 			ub.draw_rect(Rect2(ctr.x - 90.0, sz.y * 0.64 + 12.0, 180.0 * prompt_progress, 6.0), sand)
 	if message_t > 0.0:
-		var mc2 := Color(1, 0.93, 0.7, clampf(message_t, 0.0, 1.0))
+		# прозрачность ступеньками: надпись в неподвижном слое перезаписывается только при смене ступеньки
+		var mc2 := Color(1, 0.93, 0.7, snappedf(clampf(message_t, 0.0, 1.0), 0.125))
 		text(c, Vector2(ctr.x - 400.0, 128.0), message, 20, mc2, HORIZONTAL_ALIGNMENT_CENTER, 800.0)
 	if Settings.data.show_fps:
 		text(c, Vector2(22, sz.y - 14.0), "%d FPS · %d%%" % [Engine.get_frames_per_second(), int(Settings.dyn_scale * 100.0)], 12, white)
