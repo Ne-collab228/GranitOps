@@ -28,7 +28,7 @@
   шаги с поверхностью; tools/build_sfx.py, tools/sfx_test.gd. Не проверено на слух.
 
 НЕ доделано — производительность CPU/треугольники (агент Opus остановлен на середине, НЕ ПРОВЕРЕНО):
-- Код сохранён: локальная ветка worktree-agent-a1f070865c138964c (коммиты 4d0c016, 5b7b078) и патч wip/perf_opus_wip.patch
+- Код сохранён: ветка на GitHub `claude/wip-perf-2.1` (коммиты 4d0c016, 5b7b078, с перепеченными ассетами) и патч wip/perf_opus_wip.patch
   (только scripts/tools/CLAUDE.md; перепеченные assets/maps/*_terrain.res и nav в патч не вошли — при применении перепечь `--bake --map=N`).
 - Содержимое WIP: scripts/prof.gd (профайлер `--prof`), правки ИИ/навигации в level.gd, ui_batch.gd (аллокации глифов), hud, far_crowd,
   settings (LOD/дальности по пресетам), terrain.gdshader, vehicle.gd.
