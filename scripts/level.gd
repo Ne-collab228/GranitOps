@@ -320,7 +320,7 @@ func gpos(x: float, z: float, lift := 0.0) -> Vector3:
 ## Ключ кэша рельефа: параметры + высоты и цвета в 81 точке + дороги и площадки.
 ## Любая правка рельефа/дорог/площадок меняет ключ — кэш пересчитается сам.
 func terrain_key() -> String:
-	var parts := PackedStringArray([map_key, terrain_ver, str(size), str(cell), str(chunk), str(far_step()), "o7", str(outer_half), str(outer_cell), str(roads), str(pads)])
+	var parts := PackedStringArray([map_key, terrain_ver, str(size), str(cell), str(chunk), str(far_step()), "o8", str(outer_half), str(outer_cell), str(roads), str(pads)])
 	for iz in 9:
 		for ix in 9:
 			var x := -size * 0.5 + size * (ix + 0.37) / 9.0
@@ -741,7 +741,15 @@ func _chunk_shape(x0: int, z0: int) -> ConcavePolygonShape3D:
 	return shape
 
 
-## Дальние горы вокруг подробной сетки: та же функция высоты, ячейка outer_cell, куски сеткой 4x4 с LOD.
+## Дальние горы вокруг подробной сетки: та же функция высоты, 4 сектора по сторонам света (4 вызова отрисовки,
+## в кадре 1–3). Ячейка растёт с удалением от игровой зоны: outer_cell до OUTER_R1 м, ×2 до OUTER_R2 м, дальше ×4
+## (сетка блоками 4×4 ячейки, шаг блока — по его удалению; на стыке с более мелким соседом — «юбка» вниз).
+## Раньше: сплошная сетка outer_cell до горизонта (Аэродром ~110 тыс. треугольников), в WIP — куски 4×4 с LOD
+## (+8 вызовов отрисовки на любом пресете). Хранится в кэше рельефа (ключ «o8»).
+const OUTER_R1 := 500.0
+const OUTER_R2 := 1300.0
+
+
 func _outer_meshes() -> Array[ArrayMesh]:
 	var half := size * 0.5
 	var cnt := int(round(outer_half * 2.0 / outer_cell))
@@ -751,40 +759,75 @@ func _outer_meshes() -> Array[ArrayMesh]:
 	for iz in cw:
 		for ix in cw:
 			hs[iz * cw + ix] = height_fn(ix * outer_cell - outer_half, iz * outer_cell - outer_half)
+	# шаг (1, 2 или 4 ячейки) каждого блока 4×4 по удалению центра блока от подробной сетки
+	var nb := int(ceil(cnt / 4.0))
+	var bstep := PackedInt32Array()
+	bstep.resize(nb * nb)
+	for bz in nb:
+		for bx in nb:
+			var cx := (bx * 4 + 2) * outer_cell - outer_half
+			var cz := (bz * 4 + 2) * outer_cell - outer_half
+			var d := maxf(absf(cx), absf(cz)) - half - outer_cell * 3.0
+			bstep[bz * nb + bx] = 1 if d < OUTER_R1 else (2 if d < OUTER_R2 else 4)
 	var groups := {}
-	for iz in cnt:
-		for ix in cnt:
-			var cx := ix * outer_cell - outer_half + outer_cell * 0.5
-			var cz := iz * outer_cell - outer_half + outer_cell * 0.5
-			# ячейки внутри подробной сетки пропускаем
-			if absf(cx) < half and absf(cz) < half:
-				continue
-			# куски сеткой 4x4 (раньше — 4 сектора): LOD выбирается по расстоянию до коробки куска, а коробка сектора
-			# доходит до игровой зоны — дальние горы всегда рисовались в полной детализации
-			var gk := clampi(int((cx + outer_half) / (outer_half * 2.0) * 4.0), 0, 3) + 4 * clampi(int((cz + outer_half) / (outer_half * 2.0) * 4.0), 0, 3)
-			if not groups.has(gk):
-				groups[gk] = [PackedVector3Array(), PackedVector3Array(), PackedColorArray()]
-			# Packed-массивы копируются при чтении из Array — копим в локальные и кладём обратно
-			var gv: PackedVector3Array = groups[gk][0]
-			var gn: PackedVector3Array = groups[gk][1]
-			var gc: PackedColorArray = groups[gk][2]
-			var quad := [[ix, iz], [ix + 1, iz], [ix + 1, iz + 1], [ix, iz], [ix + 1, iz + 1], [ix, iz + 1]]
-			for q in quad:
-				var qx: int = q[0]
-				var qz: int = q[1]
-				var x := qx * outer_cell - outer_half
-				var z := qz * outer_cell - outer_half
-				var hl := hs[qz * cw + maxi(qx - 1, 0)]
-				var hr := hs[qz * cw + mini(qx + 1, cnt)]
-				var hd := hs[maxi(qz - 1, 0) * cw + qx]
-				var hu := hs[mini(qz + 1, cnt) * cw + qx]
-				var nv := Vector3(hl - hr, 2.0 * outer_cell, hd - hu).normalized()
-				# на краю подробной сетки опускаем на 1 м: дальняя сетка не вылезает поверх ближней
-				var edge := absf(x) <= half + 0.01 and absf(z) <= half + 0.01
-				gv.append(Vector3(x, hs[qz * cw + qx] - (1.0 if edge else 0.0), z))
-				gn.append(nv)
-				gc.append(_vertex_color(x, z, nv, ROAD_MAX))
-			groups[gk] = [gv, gn, gc]
+	var vert := func(qx: int, qz: int, drop: float) -> Array:
+		qx = clampi(qx, 0, cnt)
+		qz = clampi(qz, 0, cnt)
+		var x := qx * outer_cell - outer_half
+		var z := qz * outer_cell - outer_half
+		var hl := hs[qz * cw + maxi(qx - 1, 0)]
+		var hr := hs[qz * cw + mini(qx + 1, cnt)]
+		var hd := hs[maxi(qz - 1, 0) * cw + qx]
+		var hu := hs[mini(qz + 1, cnt) * cw + qx]
+		var nv := Vector3(hl - hr, 2.0 * outer_cell, hd - hu).normalized()
+		# на краю подробной сетки опускаем на 1 м: дальняя сетка не вылезает поверх ближней
+		var edge := absf(x) <= half + 0.01 and absf(z) <= half + 0.01
+		return [Vector3(x, hs[qz * cw + qx] - (1.0 if edge else 0.0) - drop, z), nv, _vertex_color(x, z, nv, ROAD_MAX)]
+	for bz in nb:
+		for bx in nb:
+			var k := bstep[bz * nb + bx]
+			for iz in range(bz * 4, mini(bz * 4 + 4, cnt), k):
+				for ix in range(bx * 4, mini(bx * 4 + 4, cnt), k):
+					var ix1 := mini(ix + k, cnt)
+					var iz1 := mini(iz + k, cnt)
+					var cx := (ix + ix1) * 0.5 * outer_cell - outer_half
+					var cz := (iz + iz1) * 0.5 * outer_cell - outer_half
+					# ячейки внутри подробной сетки пропускаем
+					if absf(cx) < half and absf(cz) < half:
+						continue
+					var gk := int(floor((atan2(cz, cx) + PI) / TAU * 4.0)) % 4
+					if not groups.has(gk):
+						groups[gk] = [PackedVector3Array(), PackedVector3Array(), PackedColorArray()]
+					# Packed-массивы копируются при чтении из Array — копим в локальные и кладём обратно
+					var gv: PackedVector3Array = groups[gk][0]
+					var gn: PackedVector3Array = groups[gk][1]
+					var gc: PackedColorArray = groups[gk][2]
+					var quads := [[[ix, iz, 0.0], [ix1, iz, 0.0], [ix1, iz1, 0.0], [ix, iz, 0.0], [ix1, iz1, 0.0], [ix, iz1, 0.0]]]
+					if k > 1:
+						# юбка на сторонах блока, где сосед мельче (там у соседа есть вершины посередине — щель)
+						var sides := [[ix == bx * 4, bx - 1, bz, [ix, iz1], [ix, iz]], [ix1 >= mini(bx * 4 + 4, cnt), bx + 1, bz, [ix1, iz], [ix1, iz1]],
+							[iz == bz * 4, bx, bz - 1, [ix, iz], [ix1, iz]], [iz1 >= mini(bz * 4 + 4, cnt), bx, bz + 1, [ix1, iz1], [ix, iz1]]]
+						for sd in sides:
+							var nbx: int = sd[1]
+							var nbz: int = sd[2]
+							if not sd[0] or nbx < 0 or nbz < 0 or nbx >= nb or nbz >= nb or bstep[nbz * nb + nbx] >= k:
+								continue
+							var p0: Array = sd[3]
+							var p1: Array = sd[4]
+							var sk := [[p0[0], p0[1], 0.0], [p1[0], p1[1], 0.0], [p1[0], p1[1], 15.0],
+								[p0[0], p0[1], 0.0], [p1[0], p1[1], 15.0], [p0[0], p0[1], 15.0]]
+							quads.append(sk)
+							# обе стороны (порядок обхода юбки не важен)
+							var rv := sk.duplicate()
+							rv.reverse()
+							quads.append(rv)
+					for qd in quads:
+						for q in qd:
+							var r: Array = vert.call(q[0], q[1], q[2])
+							gv.append(r[0])
+							gn.append(r[1])
+							gc.append(r[2])
+					groups[gk] = [gv, gn, gc]
 	var out: Array[ArrayMesh] = []
 	for gk in groups:
 		var g: Array = groups[gk]
@@ -793,16 +836,10 @@ func _outer_meshes() -> Array[ArrayMesh]:
 		arrays[Mesh.ARRAY_VERTEX] = g[0]
 		arrays[Mesh.ARRAY_NORMAL] = g[1]
 		arrays[Mesh.ARRAY_COLOR] = g[2]
-		# Дальние горы — сплошная сетка с ячейкой outer_cell до горизонта (Аэродром: 4 куска, ~110 тыс. треугольников
-		# в кадре на любом пресете, замер 2.0). Индексируем и строим LOD (meshoptimizer): дальше движок берёт
-		# упрощённые уровни по mesh_lod_threshold. Хранится в кэше рельефа (ключ «o7»).
 		var st := SurfaceTool.new()
 		st.create_from_arrays(arrays)
 		st.index()
-		var im := ImporterMesh.new()
-		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, st.commit_to_arrays())
-		im.generate_lods(25.0, 60.0, [])
-		out.append(im.get_mesh())
+		out.append(st.commit())
 	return out
 
 
