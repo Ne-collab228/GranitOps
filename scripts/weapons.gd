@@ -93,6 +93,25 @@ func refill() -> void:
 	medkits = maxi(medkits, 3)
 
 
+## Сеть: возрождение — стартовый комплект (полные магазины и запас, гранаты, аптечки, без перезарядки).
+func reset_kit() -> void:
+	for i in defs.size():
+		ammo[i] = int(defs[i].mag)
+		reserve[i] = int(defs[i].reserve)
+	grenades = 3
+	medkits = 3
+	reload_t = 0.0
+	switch_t = 0.0
+	switch_to = -1
+	heal_t = 0.0
+	bolt_t = 0.0
+	ads = 0.0
+	scoped = false
+	cur = 0
+	for i in models.size():
+		(models[i].root as Node3D).visible = i == cur
+
+
 ## Подобранные с противника патроны: по магазину-полтора на каждый ствол.
 func add_ammo(mags := 1.0) -> void:
 	for i in defs.size():
@@ -167,9 +186,10 @@ func throw_grenade() -> void:
 	g.linear_velocity = fwd * 17.0 + Vector3(0, 3.5, 0) + player.velocity * 0.6
 	g.angular_velocity = Vector3(randf_range(-6, 6), randf_range(-6, 6), randf_range(-6, 6))
 	if Net.in_match:
-		# сеть: у всех своя копия гранаты, урон ботам — только от копии хоста
+		# сеть: у всех своя копия гранаты, но взрыв — в точке и в момент взрыва гранаты хоста (клиентская — только полёт)
 		g.owner_peer = Net.my_id()
-		Net.local_grenade(g.position, g.linear_velocity)
+		g.gid = Net.local_grenade(g.position, g.linear_velocity)
+		g.net_visual = Net.is_client()
 	Game.fx.get_parent().add_child(g)
 	switch_t = 0.4
 	switch_to = -1

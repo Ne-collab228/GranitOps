@@ -39,7 +39,7 @@ const SHOT_RANGE := 600.0
 const ST_SIZE := 23
 const BOT_SIZE := 11
 const VEH_SIZE := 24
-const RESPAWN_T := 12.0
+const RESPAWN_T := 10.0
 const EVAC_WAIT := 45.0
 
 var online := false
@@ -180,15 +180,16 @@ func leave() -> void:
 	_ready_peers.clear()
 	_pending.clear()
 	_clear_avatars()
+	_mission_reset()
 	if was:
 		peers_changed.emit()
 
 
 func _clear_avatars() -> void:
 	for id in avatars:
-		var av: NetAvatar = avatars[id]
+		var av: Variant = avatars[id]  # узел мог быть уже освобождён вместе со сценой
 		if is_instance_valid(av):
-			av.queue_free()
+			(av as Node).queue_free()
 	avatars.clear()
 	if Game.player:
 		Game.targets = [Game.player]
@@ -213,6 +214,7 @@ func _on_server_lost() -> void:
 	_log("связь с хостом потеряна")
 	var in_game := Game.playing or match_pending
 	leave()
+	_notice("Хост вышел из игры, связь потеряна", 7.0)
 	# лобби (LobbyUI._on_disconnected) покажет сообщение; из боя/загрузки — сразу в меню
 	disconnected.emit(last_message)
 	if in_game:
@@ -322,6 +324,7 @@ func _match(map_id: int) -> void:
 	world = {}
 	_ready_peers.clear()
 	_pending.clear()
+	_mission_reset()
 	_log("матч назначен, карта %d, игроков %d" % [map_id, players.size()])
 	Settings.data.map = map_id
 	Engine.set_meta("map_arg_done", true)
@@ -470,6 +473,7 @@ func _loadouts(d: Dictionary) -> void:
 
 # ================================================================== кадр
 func _process(delta: float) -> void:
+	_mission_tick(delta)
 	if _joining:
 		_join_t += delta
 		if _join_t > 8.0:
@@ -959,38 +963,47 @@ func _e_spawn(kind: int, pos: Vector3, yaw: float) -> void:
 
 
 # ================================================================== гранаты
-## Свой бросок: у всех появляется своя копия гранаты; урон ботам — только от копии хоста.
-func local_grenade(pos: Vector3, vel: Vector3) -> void:
+## Свой бросок: у всех появляется копия гранаты (одинаковый gid). Настоящая — у хоста (своя или копия клиентской):
+## он шлёт событие взрыва с точкой (_g_boom); копия у клиента (Grenade.net_visual) только летит и взрывается по событию.
+## Возвращает gid (0 — не в матче).
+func local_grenade(pos: Vector3, vel: Vector3) -> int:
 	if not in_match:
-		return
+		return 0
+	_gren_n += 1
+	var gid := (my_id() << 16) | _gren_n
 	if is_host():
-		_grenade.rpc(pos, vel, 1)
+		_grenade.rpc(pos, vel, 1, gid)
 	else:
-		_c_grenade.rpc_id(1, pos, vel)
+		_c_grenade.rpc_id(1, pos, vel, gid)
+	return gid
 
 
 @rpc("any_peer", "call_remote", "reliable")
-func _c_grenade(pos: Vector3, vel: Vector3) -> void:
+func _c_grenade(pos: Vector3, vel: Vector3, gid: int) -> void:
 	var id := multiplayer.get_remote_sender_id()
-	if not in_match:
+	if not in_match or (gid >> 16) != id:
 		return
-	_spawn_grenade(pos, vel, id)
+	_spawn_grenade(pos, vel, id, gid)
 	for to in avatars:
 		if to != id:
-			_grenade.rpc_id(to, pos, vel, id)
+			_grenade.rpc_id(to, pos, vel, id, gid)
 
 
 @rpc("authority", "call_remote", "reliable")
-func _grenade(pos: Vector3, vel: Vector3, owner_id: int) -> void:
+func _grenade(pos: Vector3, vel: Vector3, owner_id: int, gid: int) -> void:
+	if _defer(_grenade.bind(pos, vel, owner_id, gid)):
+		return
 	if in_match:
-		_spawn_grenade(pos, vel, owner_id)
+		_spawn_grenade(pos, vel, owner_id, gid)
 
 
-func _spawn_grenade(pos: Vector3, vel: Vector3, owner_id: int) -> void:
+func _spawn_grenade(pos: Vector3, vel: Vector3, owner_id: int, gid: int) -> void:
 	if Game.fx == null or owner_id == my_id():
 		return
 	var g := Grenade.new()
 	g.owner_peer = owner_id
+	g.gid = gid
+	g.net_visual = is_client()
 	g.position = pos
 	g.linear_velocity = vel
 	Game.fx.get_parent().add_child(g)
@@ -1071,6 +1084,7 @@ func _host_rules(delta: float) -> void:
 			end_match(false)
 		return
 	_alive_t = 0.0
+	_evac_publish(at_lz, alive)
 	if at_lz == 0:
 		_evac_t = -1.0
 		return
@@ -1093,24 +1107,31 @@ func end_match(success: bool) -> void:
 	if _ended:
 		return
 	_ended = true
+	var team: Array = _team_report() if is_host() else []
 	if is_host():
-		_end.rpc(success)
-	_finish(success)
+		_end.rpc(success, team)
+	_finish(success, team)
 
 
 @rpc("authority", "call_remote", "reliable")
-func _end(success: bool) -> void:
-	if _defer(_end.bind(success)):
+func _end(success: bool, team: Array) -> void:
+	if _defer(_end.bind(success, team)):
 		return
 	_ended = true
-	_finish(success)
+	_finish(success, team)
 
 
-func _finish(success: bool) -> void:
+func _finish(success: bool, team: Array = []) -> void:
+	_ovl_set("death", "")
+	_ovl_set("evac", "")
+	_resp_t = -1.0
 	if Game.mission:
 		Game.mission.finished = true
 	if Game.main and not Game.main.ended:
-		Game.main.finish(success)
+		var why := ""
+		if not team.is_empty():
+			why = "Группа эвакуирована." if success else "Отряд уничтожен."
+		Game.main.finish(success, why, _team_lines(team))
 
 
 ## Живой товарищ (для возрождения рядом): позиция или Vector3.INF.
@@ -1253,3 +1274,283 @@ func _auto() -> void:
 			await get_tree().create_timer(1.0).timeout
 			t += 1.0 + _join_t
 		print("NET: не удалось подключиться к %s" % ip)
+
+
+# === Миссия по сети ===
+## Задачи миссии (заряды, разведданные) — Net.request_act/_c_act/_m_act и Mission.host_act/net_event (хост решает, событие всем).
+## Здесь: подсумки с боеприпасами, возрождение у товарища, экран ожидания/смерти (надпись поверх боя), итоги отряда,
+## события гранат (см. «гранаты»), уведомления, переживающие выход в меню.
+var grenades := {}  # gid -> Grenade (копии на этой машине)
+## Последний взрыв гранаты (для проверок): сколько было и где.
+var boom_n := 0
+var boom_pos := Vector3.ZERO
+var _gren_n := 0
+var _resp_t := -1.0
+var _ovl: CanvasLayer
+var _ovl_lbl: Label
+var _ovl_txt := {}  # ключ -> строка («death», «evac», «notice»)
+var _notice_t := 0.0
+var _evac_key := ""
+var _team := {}  # peer -> [убито, в голову, выстрелов, попаданий] (клиенты шлют раз в секунду)
+var _cstat_t := 0.0
+
+
+func _mission_reset() -> void:
+	_resp_t = -1.0
+	_evac_key = ""
+	_team.clear()
+	grenades.clear()
+	_ovl_set("death", "")
+	_ovl_set("evac", "")
+
+
+## Каждый кадр (и вне матча — гаснет уведомление): возрождение, статистика клиента.
+func _mission_tick(delta: float) -> void:
+	if _notice_t > 0.0:
+		_notice_t -= delta
+		if _notice_t <= 0.0:
+			_ovl_set("notice", "")
+	if not in_match or not Game.playing or Game.player == null or _ended:
+		return
+	var p: Player = Game.player
+	if p.dead:
+		if alive_mate_pos() == Vector3.INF:
+			_resp_t = -1.0
+			_ovl_set("death", "Вы погибли. Отряд уничтожен")
+		else:
+			if _resp_t < 0.0:
+				_resp_t = RESPAWN_T
+			_resp_t -= delta
+			if _resp_t <= 0.0:
+				_respawn_now()
+			else:
+				_ovl_set("death", "Вы погибли. Возрождение через %d с" % int(ceil(_resp_t)))
+	elif _resp_t >= 0.0:
+		_resp_t = -1.0
+		_ovl_set("death", "")
+	if is_client():
+		_cstat_t += delta
+		if _cstat_t >= 1.0:
+			_cstat_t = 0.0
+			var s: Dictionary = Game.stats
+			_c_stats.rpc_id(1, [int(s.kills), int(s.headshots), int(s.shots), int(s.hits)])
+
+
+## Игрок погиб (Main.on_player_dead): запустить отсчёт возрождения, если жив кто-то из отряда.
+func player_died() -> void:
+	_resp_t = RESPAWN_T if alive_mate_pos() != Vector3.INF else -1.0
+	if Game.hud:
+		Game.hud.show_message("Вы погибли", 3.0)
+
+
+func _respawn_now() -> void:
+	var p: Player = Game.player
+	var at := _respawn_point()
+	_resp_t = -1.0
+	if at == Vector3.INF or p == null or not p.dead:
+		return
+	p.respawn(at)
+	_ovl_set("death", "")
+	if Game.hud:
+		Game.hud.show_message("Вы возвращены в бой рядом с товарищем", 3.0)
+	_log("возрождение у товарища: %s" % str(at))
+
+
+## Безопасная точка возрождения у живого товарища: без стен между ними, есть земля, голова свободна.
+func _respawn_point() -> Vector3:
+	var a := alive_mate_pos()
+	if a == Vector3.INF:
+		return a
+	var space := Game.player.get_world_3d().direct_space_state
+	var cands: Array[Vector3] = [Vector3.ZERO]
+	for r in [1.6, 2.6]:
+		for k in 8:
+			var ang := TAU * k / 8.0
+			cands.append(Vector3(cos(ang), 0.0, sin(ang)) * r)
+	var eye := a + Vector3(0, 1.2, 0)
+	for c in cands:
+		var q := PhysicsRayQueryParameters3D.create(eye, a + c + Vector3(0, 1.2, 0), Game.L_WORLD)
+		if not space.intersect_ray(q).is_empty():
+			continue
+		var g := PhysicsRayQueryParameters3D.create(a + c + Vector3(0, 1.5, 0), a + c - Vector3(0, 3.0, 0), Game.L_WORLD)
+		var h := space.intersect_ray(g)
+		if h.is_empty():
+			continue
+		var pt: Vector3 = (h.position as Vector3) + Vector3(0, 0.1, 0)
+		var u := PhysicsRayQueryParameters3D.create(pt + Vector3(0, 0.3, 0), pt + Vector3(0, 1.8, 0), Game.L_WORLD)
+		if space.intersect_ray(u).is_empty():
+			return pt
+	return a
+
+
+# ------------------------------------------------------------------ подсумки
+## Хост: новый подсумок (номер pid) — клиенты кладут такой же.
+func pickup_drop(pid: int, pos: Vector3, yaw: float) -> void:
+	if is_host() and in_match:
+		_p_drop.rpc(pid, pos, yaw)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _p_drop(pid: int, pos: Vector3, yaw: float) -> void:
+	if _defer(_p_drop.bind(pid, pos, yaw)):
+		return
+	if in_match and Game.mission:
+		Game.mission.make_pickup(pos, yaw, pid)
+
+
+## Клиент: стою у подсумка pid — хост решает, кто успел.
+func request_pickup(pid: int) -> void:
+	if is_client() and in_match:
+		_c_pickup.rpc_id(1, pid)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_pickup(pid: int) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	var av: NetAvatar = avatars.get(id)
+	if not in_match or Game.mission == null or av == null or not is_instance_valid(av) or av.dead:
+		return
+	for n in Game.pickups:
+		if is_instance_valid(n) and int(n.get_meta("pid", 0)) == pid:
+			if av._to.distance_to((n as Node3D).global_position) > 4.5:
+				return
+			if Game.mission.take_pickup(pid):
+				pickup_gone(pid, id, randf() < 0.2)
+			return
+
+
+## Хост: подсумок pid подобран игроком by — убрать у всех; подобравший (клиент) получает патроны (gren — и гранату).
+func pickup_gone(pid: int, by: int, gren: bool) -> void:
+	if is_host() and in_match:
+		_p_gone.rpc(pid, by, gren)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _p_gone(pid: int, by: int, gren: bool) -> void:
+	if _defer(_p_gone.bind(pid, by, gren)):
+		return
+	if not in_match or Game.mission == null:
+		return
+	Game.mission.take_pickup(pid)
+	if by == my_id() and Game.player and not Game.player.dead:
+		Game.mission.apply_pickup(Game.player, gren)
+
+
+# ------------------------------------------------------------------ взрыв гранаты
+## Хост: граната gid взорвалась в точке pos.
+func grenade_boom(gid: int, pos: Vector3, owner_id: int) -> void:
+	if is_host() and in_match:
+		boom_n += 1
+		boom_pos = pos
+		_g_boom.rpc(gid, pos, owner_id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _g_boom(gid: int, pos: Vector3, owner_id: int) -> void:
+	if _defer(_g_boom.bind(gid, pos, owner_id)):
+		return
+	if not in_match or Game.fx == null:
+		return
+	var g: Variant = grenades.get(gid)
+	if g != null and is_instance_valid(g):
+		(g as Node).queue_free()
+	grenades.erase(gid)
+	boom_n += 1
+	boom_pos = pos
+	Game.fx.explosion(pos, 10.0, 180.0, owner_id)
+
+
+# ------------------------------------------------------------------ эвакуация и итоги
+## Хост: сколько живых в зоне эвакуации — всем (надпись «ждём товарищей n/m»).
+func _evac_publish(at: int, alive: int) -> void:
+	var t := int(ceil(_evac_t)) if _evac_t > 0.0 and at > 0 else 0
+	var key := "%d/%d/%d" % [at, alive, t]
+	if key == _evac_key:
+		return
+	_evac_key = key
+	_evac_show(at, alive, t)
+	_evac_st.rpc(at, alive, t)
+
+
+func _evac_show(at: int, alive: int, t: int) -> void:
+	if at <= 0 or at >= alive:
+		_ovl_set("evac", "")
+		return
+	var txt := "Эвакуация: в зоне %d из %d. Ждём товарищей" % [at, alive]
+	if t > 0:
+		txt += " (%d с)" % t
+	_ovl_set("evac", txt)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _evac_st(at: int, alive: int, t: int) -> void:
+	if in_match and not _ended:
+		_evac_show(at, alive, t)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_stats(a: Array) -> void:
+	if is_host() and a.size() == 4:
+		_team[multiplayer.get_remote_sender_id()] = [int(a[0]), int(a[1]), int(a[2]), int(a[3])]
+
+
+## Хост: итоги всех бойцов — [[имя, убито, в голову, выстрелов, попаданий], ...] (свои цифры берутся из Game.stats).
+func _team_report() -> Array:
+	var out: Array = []
+	var s: Dictionary = Game.stats
+	out.append([my_name, int(s.kills), int(s.headshots), int(s.shots), int(s.hits)])
+	for id in players:
+		if id == my_id():
+			continue
+		var t: Array = _team.get(id, [0, 0, 0, 0])
+		out.append([String(players[id].get("name", "Игрок")), t[0], t[1], t[2], t[3]])
+	return out
+
+
+func _team_lines(team: Array) -> Array:
+	if team.is_empty():
+		return []
+	var kills := 0
+	for r in team:
+		kills += int(r[1])
+	var out: Array = ["ОТРЯД: бойцов %d, уничтожено противников %d" % [team.size(), kills]]
+	for r in team:
+		var acc := 0
+		if int(r[3]) > 0:
+			acc = int(100.0 * float(r[4]) / float(r[3]))
+		out.append("  %s: убито %d (в голову %d), точность %d%%" % [String(r[0]), int(r[1]), int(r[2]), acc])
+	return out
+
+
+# ------------------------------------------------------------------ надпись поверх боя
+func _ovl_set(key: String, text: String) -> void:
+	if text == "" and not _ovl_txt.has(key):
+		return
+	_ovl_txt[key] = text
+	if _ovl == null:
+		_ovl = CanvasLayer.new()
+		_ovl.layer = 12
+		add_child(_ovl)
+		_ovl_lbl = Label.new()
+		_ovl_lbl.set_anchors_preset(Control.PRESET_TOP_WIDE)
+		_ovl_lbl.offset_top = 70.0
+		_ovl_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_ovl_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_ovl_lbl.add_theme_font_size_override("font_size", 26)
+		_ovl_lbl.add_theme_color_override("font_color", Color(1.0, 0.92, 0.7))
+		_ovl_lbl.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.95))
+		_ovl_lbl.add_theme_constant_override("outline_size", 8)
+		_ovl.add_child(_ovl_lbl)
+	var lines: Array[String] = []
+	for k in ["notice", "death", "evac"]:
+		var v: String = String(_ovl_txt.get(k, ""))
+		if v != "":
+			lines.append(v)
+	_ovl_lbl.text = "\n".join(lines)
+	_ovl.visible = not lines.is_empty()
+
+
+## Уведомление поверх меню/боя на sec секунд (переживает выход в меню и перезагрузку сцены).
+func _notice(text: String, sec: float) -> void:
+	_notice_t = sec
+	_ovl_set("notice", text)

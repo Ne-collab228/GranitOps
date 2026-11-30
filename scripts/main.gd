@@ -412,17 +412,16 @@ func restart(autostart: bool) -> void:
 func on_player_dead() -> void:
 	Blackbox.event("смерть")
 	if Net.in_match:
-		# кооператив: бой идёт дальше, конец — когда погибли все (решает хост, Net._host_rules)
-		# этап 2: возрождение у живого товарища (Net.alive_mate_pos)
-		if hud:
-			hud.show_message("Вы погибли. Бой продолжают товарищи", 6.0)
+		# кооператив: бой идёт дальше, конец — когда погибли все (решает хост, Net._host_rules);
+		# живой товарищ есть — возрождение рядом с ним через 10 с (Net.player_died)
+		Net.player_died()
 		return
 	ended = true
 	await get_tree().create_timer(2.2).timeout
 	finish(false)
 
 
-func finish(success: bool) -> void:
+func finish(success: bool, reason := "", extra: Array = []) -> void:
 	ended = true
 	_thermal_off()
 	Game.playing = false
@@ -432,7 +431,9 @@ func finish(success: bool) -> void:
 		Sfx.play("radio")
 	get_tree().paused = true
 	await freeze_3d(true)
-	menu.show_debrief(success, "Группа эвакуирована." if success else "Вы погибли.")
+	if reason == "":
+		reason = "Группа эвакуирована." if success else "Вы погибли."
+	menu.show_debrief(success, reason, extra)
 
 
 # ------------------------------------------------------------------ автотест (--test)

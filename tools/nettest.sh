@@ -1,6 +1,6 @@
 #!/bin/sh
 # Сетевой автотест кооператива: хост и клиент двумя процессами через 127.0.0.1 (scripts/net_test.gd).
-# Использование: sh tools/nettest.sh [--x] [--map=N] [--timeout=СЕК] [--nocheck]
+# Использование: sh tools/nettest.sh [--x] [--map=N] [--timeout=СЕК] [--nocheck] [--scenario=mission]
 #   по умолчанию оба процесса headless; --x — два окна 802x360 с программным GL (tools/run_x.sh, медленно).
 # Логи: $NETTEST_DIR (по умолчанию /tmp/nettest): host.log, client.log. Код возврата 0 — оба PASS, иначе 1.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,12 +10,14 @@ MODE=headless
 MAP=0
 LIMIT=300
 CHECK=1
+SCEN=""
 for a in "$@"; do
   case "$a" in
     --x) MODE=x ;;
     --map=*) MAP="${a#--map=}" ;;
     --timeout=*) LIMIT="${a#--timeout=}" ;;
     --nocheck) CHECK=0 ;;
+    --scenario=*) SCEN="--scenario=${a#--scenario=}" ;;
     *) echo "неизвестный аргумент: $a"; exit 2 ;;
   esac
 done
@@ -37,9 +39,9 @@ trap cleanup EXIT INT TERM
 run() {  # run <роль> <лог> [доп. аргументы игры]
   role="$1"; log="$2"; shift 2
   if [ "$MODE" = x ]; then
-    timeout "$LIMIT" sh tools/run_x.sh --path . --resolution 802x360 -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" "$@" >"$log" 2>&1 &
+    timeout "$LIMIT" sh tools/run_x.sh --path . --resolution 802x360 -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" $SCEN "$@" >"$log" 2>&1 &
   else
-    timeout "$LIMIT" "$G" --headless --path . -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" "$@" >"$log" 2>&1 &
+    timeout "$LIMIT" "$G" --headless --path . -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" $SCEN "$@" >"$log" 2>&1 &
   fi
   PIDS="$PIDS $!"
 }

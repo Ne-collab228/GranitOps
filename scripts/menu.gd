@@ -314,7 +314,7 @@ func _build_debrief() -> void:
 	h.add_child(_button("В МЕНЮ", func(): menu_pressed.emit(), 230.0))
 
 
-func show_debrief(success: bool, reason := "") -> void:
+func show_debrief(success: bool, reason := "", extra: Array = []) -> void:
 	var s: Dictionary = Game.stats
 	debrief_title.text = "ЗАДАНИЕ ВЫПОЛНЕНО" if success else "ОПЕРАЦИЯ ПРОВАЛЕНА"
 	debrief_title.add_theme_color_override("font_color", SAND if success else Color(0.95, 0.35, 0.28))
@@ -330,6 +330,9 @@ func show_debrief(success: bool, reason := "") -> void:
 		"Самое дальнее поражение: %d м" % int(s.longest),
 		"Получено урона: %d" % int(s.damage),
 	]
+	if not extra.is_empty():
+		lines.append(" ")  # сеть: общий результат отряда
+		lines.append_array(extra)
 	debrief_text.text = "\n".join(lines.filter(func(l): return l != ""))
 	show_panel("debrief")
 

@@ -196,6 +196,17 @@ func _run() -> void:
 	if not await _need("меню загружено", func(): return Engine.has_meta("nettest_menu"), 150.0):
 		return
 	await _secs(1.0)
+	var scen := ""
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--scenario="):
+			scen = a.get_slice("=", 1)
+	if scen == "mission":
+		var sc := NetTestMission.new(self)
+		if role == "host":
+			await sc.run_host()
+		else:
+			await sc.run_client()
+		return
 	if role == "host":
 		await _host()
 	elif role == "client":

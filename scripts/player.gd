@@ -562,6 +562,25 @@ func take_damage(dmg: float, from: Vector3) -> void:
 		Game.main.on_player_dead()
 
 
+## Сеть: возрождение у товарища — полное здоровье, стартовый боезапас, камера на место.
+func respawn(pos: Vector3) -> void:
+	dead = false
+	dead_t = 0.0
+	hp = 100.0
+	armor = 60.0
+	stamina = 100.0
+	suppression = 0.0
+	regen_wait = 0.0
+	exhausted = false
+	velocity = Vector3.ZERO
+	global_position = pos
+	_set_crouch(false)
+	head.position.y = eye_h
+	cam.rotation.z = 0.0
+	weapons.visible = true
+	weapons.reset_kit()
+
+
 func on_hit_enemy(res: Dictionary, dist: float) -> void:
 	Game.stats.hits += 1
 	var killed: bool = res.get("killed", false)
