@@ -26,6 +26,9 @@ var _to := Vector3.ZERO
 var _t := 1.0
 var _yaw_to := 0.0
 var _got := false
+## Длительность сглаживания — измеренный интервал пакетов (20 Гц у отправителя, на телефоне плавает).
+var _dt := 0.05
+var _ms := 0
 
 
 func _ready() -> void:
@@ -76,6 +79,10 @@ func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bo
 	_got = true
 	_to = pos
 	_t = 0.0
+	var now := Time.get_ticks_msec()
+	if _ms > 0:
+		_dt = clampf((now - _ms) / 1000.0, 0.03, 0.25)
+	_ms = now
 	_yaw_to = yaw_
 	aim_pitch = clampf(pitch, -1.0, 1.0)
 	crouching = crouch_
@@ -85,7 +92,9 @@ func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bo
 		fired_t = minf(fired_t, 0.5)
 	vehicle = veh
 	visible = veh == null
-	shape.disabled = veh != null or dead_
+	var off := veh != null or dead_
+	if shape.disabled != off:
+		shape.disabled = off
 	velocity = vel
 	if dead_ != dead:
 		dead = dead_
@@ -115,7 +124,7 @@ func shot_fx() -> void:
 
 func _physics_process(delta: float) -> void:
 	if _t < 1.0:
-		_t = minf(1.0, _t + delta / 0.06)
+		_t = minf(1.0, _t + delta / _dt)
 		global_position = _from.lerp(_to, _t)
 	target_yaw = _yaw_to
 	if not dead:

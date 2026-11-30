@@ -88,6 +88,13 @@ var _stat_in := 0
 var _stat_bots := 0
 var _quit_after := 0.0
 var _match_t := 0.0
+## Хост: клиенты, у которых бой уже начался (прислали _c_ready) — только им идут снапшоты ботов.
+var _ready_peers := {}
+## Клиент: события хоста, пришедшие между назначением матча и своим begin() (мир ещё строится) —
+## применяются по порядку в begin(), иначе терялись бы смерть/появление ботов и сдвигались номера.
+var _pending: Array[Callable] = []
+## Печатать строки NET: (на телефоне лишний вывод не нужен): проверки и отладка.
+var verbose := false
 
 
 func _ready() -> void:
@@ -103,6 +110,8 @@ func _ready() -> void:
 	else:
 		my_name = "Боец %d" % (randi() % 90 + 10)
 	_state_buf.resize(ST_SIZE)
+	var a := OS.get_cmdline_user_args()
+	verbose = OS.is_debug_build() or "--nethost" in a or Game.arg_prefix("--netjoin") or Game.arg_prefix("--nettest") or Game.arg_prefix("--soak") or "--netlog" in a
 	_auto.call_deferred()
 
 
@@ -167,6 +176,9 @@ func leave() -> void:
 	_loaded.clear()
 	in_match = false
 	match_pending = false
+	world = {}
+	_ready_peers.clear()
+	_pending.clear()
 	_clear_avatars()
 	if was:
 		peers_changed.emit()
@@ -198,7 +210,7 @@ func _fail(reason: String) -> void:
 
 func _on_server_lost() -> void:
 	last_message = "Связь с хостом потеряна"
-	print("NET: связь с хостом потеряна")
+	_log("связь с хостом потеряна")
 	var in_game := Game.playing or match_pending
 	leave()
 	# лобби (LobbyUI._on_disconnected) покажет сообщение; из боя/загрузки — сразу в меню
@@ -209,7 +221,7 @@ func _on_server_lost() -> void:
 
 func _on_peer_connected(id: int) -> void:
 	if multiplayer.is_server():
-		print("NET: подключился peer %d" % id)
+		_log("подключился peer %d" % id)
 
 
 func _on_peer_disconnected(id: int) -> void:
@@ -220,7 +232,8 @@ func _on_peer_disconnected(id: int) -> void:
 	loadouts.erase(id)
 	_loaded.erase(id)
 	_sent_sig.erase(id)
-	print("NET: отключился %s (peer %d)" % [nm, id])
+	_ready_peers.erase(id)
+	_log("отключился %s (peer %d)" % [nm, id])
 	if avatars.has(id):
 		_drop_avatar(id)
 		_msg_all(nm + " отключился")
@@ -231,6 +244,9 @@ func _on_peer_disconnected(id: int) -> void:
 @rpc("any_peer", "call_remote", "reliable")
 func _hello(ver: String, pname: String) -> void:
 	var id := multiplayer.get_remote_sender_id()
+	if players.has(id):
+		_welcome.rpc_id(id, players)  # повторный hello уже принятого игрока — не выгонять
+		return
 	if ver != version():
 		_kick(id, "Разные версии игры (у хоста %s, у вас %s)" % [version(), ver])
 	elif players.size() >= MAX_PLAYERS:
@@ -304,7 +320,9 @@ func _match(map_id: int) -> void:
 	loadouts.clear()
 	avatars.clear()
 	world = {}
-	print("NET: матч назначен, карта %d, игроков %d" % [map_id, players.size()])
+	_ready_peers.clear()
+	_pending.clear()
+	_log("матч назначен, карта %d, игроков %d" % [map_id, players.size()])
 	Settings.data.map = map_id
 	Engine.set_meta("map_arg_done", true)
 	match_started.emit(map_id)
@@ -316,22 +334,6 @@ func _main_restart(autostart: bool) -> void:
 	var m: Node = Game.main
 	if m != null and is_instance_valid(m) and m.is_inside_tree():
 		m.restart(autostart)
-
-
-## Вернуться всем в лобби (хост вышел в меню из боя/итогов).
-func to_lobby() -> void:
-	if is_host():
-		_lobby.rpc()
-	match_pending = false
-	in_match = false
-
-
-@rpc("authority", "call_remote", "reliable")
-func _lobby() -> void:
-	match_pending = false
-	in_match = false
-	last_message = "Хост вернулся в меню"
-	_main_restart(false)
 
 
 ## Клиент: карта загружена — ждём мир от хоста.
@@ -352,7 +354,7 @@ func host_wait_loaded(timeout := 150.0) -> void:
 		for id in players:
 			if id != 1 and not _loaded.has(id):
 				all = false
-		if all:
+		if all or not online:
 			return
 		await get_tree().process_frame
 		t += get_process_delta_time()
@@ -398,7 +400,30 @@ func begin() -> void:
 		_loadouts.rpc(loadouts)
 	else:
 		_c_loadout.rpc_id(1, lo)
-	print("NET: бой начался (%s), ботов %d, машин %d, товарищей %d" % [role(), Game.enemies.size(), Game.vehicles.size(), avatars.size()])
+		var q := _pending.duplicate()
+		_pending.clear()
+		for c in q:
+			(c as Callable).call()
+		_c_ready.rpc_id(1)
+	_log("бой начался (%s), ботов %d, машин %d, товарищей %d" % [role(), Game.enemies.size(), Game.vehicles.size(), avatars.size()])
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_ready() -> void:
+	_ready_peers[multiplayer.get_remote_sender_id()] = true
+
+
+## Клиент: событие хоста пришло до своего begin() — отложить (true). Вне матча — отбросить (false и не в матче).
+func _defer(c: Callable) -> bool:
+	if is_client() and match_pending and not in_match:
+		_pending.append(c)
+		return true
+	return false
+
+
+func _log(text: String) -> void:
+	if verbose:
+		print("NET: " + text)
 
 
 func role() -> String:
@@ -422,6 +447,15 @@ func _make_avatar(id: int) -> NetAvatar:
 
 @rpc("any_peer", "call_remote", "reliable")
 func _c_loadout(lo: Array) -> void:
+	# проверка присланного: не больше 4 слотов по 8 полей нужных типов
+	if lo.size() > 4:
+		return
+	for d in lo:
+		if not d is Array or (d as Array).size() != 8 or not (d[0] is String):
+			return
+		for k in range(1, 8):
+			if not (d[k] is float or d[k] is int):
+				return
 	loadouts[multiplayer.get_remote_sender_id()] = lo
 	_loadouts.rpc(loadouts)
 
@@ -614,63 +648,96 @@ func _s_players(b: PackedByteArray) -> void:
 
 
 # ------------------------------------------------------------------ боты (11 байт, 10 Гц, в радиусе 250 м)
+## Записей в одном пакете: 90 × 11 + 2 = 992 байта — меньше MTU (иначе ENet дробит, теряется весь снапшот).
+const BOT_PER_PKT := 90
+var _bot_rec := PackedByteArray()
+var _bot_pos := PackedVector3Array()
+var _bot_key := PackedInt64Array()
+var _bot_idx := PackedInt32Array()
+
+
 func _send_bots() -> void:
 	if avatars.is_empty():
 		return
+	_bot_tick += 1  # один раз за снапшот: полный повтор каждого бота раз в 10 снапшотов (1 с) у всех клиентов
+	# записи живых ботов считаются один раз на снапшот, дальше — только отбор по дальности для каждого клиента
 	var ne := Game.enemies.size()
+	_bot_rec.resize(ne * BOT_SIZE)
+	_bot_pos.resize(ne)
+	_bot_key.resize(ne)
+	_bot_idx.resize(ne)
+	var m := 0
+	for i in ne:
+		var e: Enemy = Game.enemies[i]
+		if e.state == Enemy.St.DEAD:
+			continue
+		var gp := e.global_position
+		var x := clampi(roundi(gp.x * 16.0), -32768, 32767)
+		var y := clampi(roundi(gp.y * 32.0), -32768, 32767)
+		var z := clampi(roundi(gp.z * 16.0), -32768, 32767)
+		var yw := int(fposmod(e.yaw, TAU) / TAU * 256.0) & 255
+		var pt := clampi(int(e.aim_pitch / 1.2 * 127.0), -127, 127)
+		var f := 0
+		if e.state == Enemy.St.COMBAT:
+			f = 2
+		elif e.state == Enemy.St.INVESTIGATE:
+			f = 1
+		if e.want_crouch:
+			f |= 4
+		if e.sees and e.react_t <= 0.4:
+			f |= 8
+		var off := m * BOT_SIZE
+		_bot_rec.encode_u16(off, i)
+		_bot_rec.encode_s16(off + 2, x)
+		_bot_rec.encode_s16(off + 4, y)
+		_bot_rec.encode_s16(off + 6, z)
+		_bot_rec.encode_u8(off + 8, yw)
+		_bot_rec.encode_s8(off + 9, pt)
+		_bot_rec.encode_u8(off + 10, f)
+		# подпись без выделения памяти: поля, упакованные в одно 64-битное число
+		_bot_key[m] = (x & 0xFFFF) | ((y & 0xFFFF) << 16) | ((z & 0xFFFF) << 32) | (yw << 48) | ((pt & 0xFF) << 56) ^ (f << 44)
+		_bot_pos[m] = gp
+		_bot_idx[m] = i
+		m += 1
+	var r2 := BOT_RANGE * BOT_RANGE
 	for id in avatars:
 		var av: NetAvatar = avatars[id]
-		if not is_instance_valid(av):
+		if not is_instance_valid(av) or not _ready_peers.has(id):
 			continue
 		var c := av._to
 		if not _sent_sig.has(id):
 			_sent_sig[id] = {}
 		var sig: Dictionary = _sent_sig[id]
 		var b := PackedByteArray()
-		b.resize(2 + 64 * BOT_SIZE)
 		var n := 0
-		_bot_tick += 1
-		var r2 := BOT_RANGE * BOT_RANGE
-		for i in ne:
-			var e: Enemy = Game.enemies[i]
-			if e.state == Enemy.St.DEAD or e.global_position.distance_squared_to(c) > r2:
+		for k in m:
+			if _bot_pos[k].distance_squared_to(c) > r2:
 				continue
-			var x := clampi(roundi(e.global_position.x * 16.0), -32768, 32767)
-			var y := clampi(roundi(e.global_position.y * 32.0), -32768, 32767)
-			var z := clampi(roundi(e.global_position.z * 16.0), -32768, 32767)
-			var yw := int(fposmod(e.yaw, TAU) / TAU * 256.0) & 255
-			var pt := clampi(int(e.aim_pitch / 1.2 * 127.0), -127, 127)
-			var f := 0
-			if e.state == Enemy.St.COMBAT:
-				f = 2
-			elif e.state == Enemy.St.INVESTIGATE:
-				f = 1
-			if e.want_crouch:
-				f |= 4
-			if e.sees and e.react_t <= 0.4:
-				f |= 8
-			var s := hash([x, y, z, yw, pt, f])
-			if int(sig.get(i, -1)) == s and (_bot_tick + i) % 10 != 0:
+			var i := _bot_idx[k]
+			var key := _bot_key[k]
+			if int(sig.get(i, 0)) == key and (_bot_tick + i) % 10 != 0:
 				continue
-			sig[i] = s
-			var off := 2 + n * BOT_SIZE
-			if off + BOT_SIZE > b.size():
-				b.resize(off + 32 * BOT_SIZE)
-			b.encode_u16(off, i)
-			b.encode_s16(off + 2, x)
-			b.encode_s16(off + 4, y)
-			b.encode_s16(off + 6, z)
-			b.encode_u8(off + 8, yw)
-			b.encode_s8(off + 9, pt)
-			b.encode_u8(off + 10, f)
+			sig[i] = key
+			if n == 0:
+				b.resize(2 + BOT_PER_PKT * BOT_SIZE)
+			var src := k * BOT_SIZE
+			var dst := 2 + n * BOT_SIZE
+			for j in BOT_SIZE:
+				b[dst + j] = _bot_rec[src + j]
 			n += 1
-		if n == 0:
-			continue
-		b.resize(2 + n * BOT_SIZE)
-		b.encode_u16(0, n)
-		bot_recs += n
-		bytes_out += b.size()
-		_s_bots.rpc_id(id, b)
+			if n == BOT_PER_PKT:
+				_flush_bots(int(id), b, n)
+				n = 0
+		if n > 0:
+			_flush_bots(int(id), b, n)
+
+
+func _flush_bots(id: int, b: PackedByteArray, n: int) -> void:
+	b.resize(2 + n * BOT_SIZE)
+	b.encode_u16(0, n)
+	bot_recs += n
+	bytes_out += b.size()
+	_s_bots.rpc_id(id, b)
 
 
 @rpc("authority", "call_remote", "unreliable_ordered", 2)
@@ -777,8 +844,14 @@ func _near(id: int, pos: Vector3, r: float) -> bool:
 func _c_shot(origin: Vector3, dirs: PackedVector3Array, slot: int) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	bytes_in += 16 + dirs.size() * 12
-	if not in_match:
+	if not in_match or dirs.size() > 16 or not avatars.has(id):
 		return
+	slot = clampi(slot, 0, 3)
+	var av: NetAvatar = avatars[id]
+	if not is_instance_valid(av) or av.dead or av._to.distance_to(origin) > 6.0:
+		return  # выстрел не от своего аватара (или мёртвого) — не принимать
+	for k in dirs.size():
+		dirs[k] = dirs[k].normalized()
 	_play_shot(id, origin, dirs, slot, false)
 	for to in avatars:
 		if to != id and _near(to, origin, SHOT_RANGE):
@@ -798,7 +871,7 @@ func _play_shot(id: int, origin: Vector3, dirs: PackedVector3Array, slot: int, v
 	if av == null or not is_instance_valid(av) or Game.ballistics == null:
 		return
 	var lo: Array = loadouts.get(id, [])
-	var d: Array = lo[slot] if slot < lo.size() else ["shot_ar", 0.0, 1.0, 880.0, 30.0, 0.25, 90.0, 3]
+	var d: Array = lo[slot] if slot >= 0 and slot < lo.size() else ["shot_ar", 0.0, 1.0, 880.0, 30.0, 0.25, 90.0, 3]
 	av.shot_fx()
 	var muzzle: Vector3 = origin if av.vehicle else av.muzzle_pos()
 	var listener: Vector3 = Game.player.global_position
@@ -831,11 +904,11 @@ func _hit(killed: bool, head: bool, dist: float) -> void:
 func enemy_shot(e: Enemy, origin: Vector3, dir: Vector3, dmg: float, tracer: bool) -> void:
 	if not in_match:
 		return
-	var i := Game.enemies.find(e)
+	var i := e.net_idx
 	if i < 0:
 		return
 	for id in avatars:
-		if _near(id, origin, SHOT_RANGE):
+		if _ready_peers.has(id) and _near(id, origin, SHOT_RANGE):
 			bytes_out += 40
 			_e_shot.rpc_id(id, i, origin, dir, dmg, tracer)
 
@@ -858,16 +931,17 @@ func _e_shot(i: int, origin: Vector3, dir: Vector3, dmg: float, tracer: bool) ->
 func enemy_died(e: Enemy, dir: Vector3) -> void:
 	if not in_match:
 		return
-	var i := Game.enemies.find(e)
-	if i >= 0:
-		_e_die.rpc(i, dir)
+	if e.net_idx >= 0:
+		_e_die.rpc(e.net_idx, dir)
 
 
 @rpc("authority", "call_remote", "reliable")
 func _e_die(i: int, dir: Vector3) -> void:
-	if in_match and i < Game.enemies.size():
+	if _defer(_e_die.bind(i, dir)):
+		return
+	if in_match and i >= 0 and i < Game.enemies.size():
 		Game.enemies[i].net_die(dir)
-		print("NET: бот #%d убит (сообщение хоста)" % i)
+		_log("бот #%d убит (сообщение хоста)" % i)
 
 
 ## Хост: новый бот посреди боя (высадка экипажа) — клиенты добавляют куклу в конец Game.enemies.
@@ -878,6 +952,8 @@ func enemy_spawned(e: Enemy) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _e_spawn(kind: int, pos: Vector3, yaw: float) -> void:
+	if _defer(_e_spawn.bind(kind, pos, yaw)):
+		return
 	if in_match and Game.main:
 		Game.main.spawn_puppet(kind, pos, yaw)
 
@@ -928,8 +1004,16 @@ func request_act(id: String) -> void:
 
 @rpc("any_peer", "call_remote", "reliable")
 func _c_act(id: String) -> void:
-	if in_match and Game.mission:
-		Game.mission.host_act(id)
+	if not in_match or Game.mission == null:
+		return
+	# живой товарищ рядом с целью (как у своего игрока — подсказка в 2.8 м, с запасом на задержку)
+	var av: NetAvatar = avatars.get(multiplayer.get_remote_sender_id())
+	var o: Dictionary = Game.mission._obj(id)
+	if av == null or not is_instance_valid(av) or av.dead or o.is_empty():
+		return
+	if av._to.distance_to(o.pos as Vector3) > 6.0:
+		return
+	Game.mission.host_act(id)
 
 
 ## Хост: событие миссии всем клиентам. kind: 0 — заряд установлен, 1 — разведданные, 2 — подрыв.
@@ -940,6 +1024,8 @@ func mission_event(kind: int, id: String) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _m_act(kind: int, id: String) -> void:
+	if _defer(_m_act.bind(kind, id)):
+		return
 	if in_match and Game.mission:
 		Game.mission.net_event(kind, id)
 
@@ -1014,6 +1100,8 @@ func end_match(success: bool) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _end(success: bool) -> void:
+	if _defer(_end.bind(success)):
+		return
 	_ended = true
 	_finish(success)
 
@@ -1050,6 +1138,8 @@ func damage_peer(id: int, dmg: float, from: Vector3) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _damage(dmg: float, from: Vector3) -> void:
+	if _defer(_damage.bind(dmg, from)):
+		return
 	if in_match and Game.player:
 		Game.player.take_damage(dmg, from)
 
@@ -1074,7 +1164,9 @@ func vehicle_event(v: Vehicle, ev: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _v_event(vi: int, ev: int) -> void:
-	if not in_match or vi >= Game.vehicles.size():
+	if _defer(_v_event.bind(vi, ev)):
+		return
+	if not in_match or vi < 0 or vi >= Game.vehicles.size():
 		return
 	var v: Vehicle = Game.vehicles[vi]
 	if ev == 1:
@@ -1086,6 +1178,8 @@ func _v_event(vi: int, ev: int) -> void:
 # ================================================================== статистика и автозапуск (проверки)
 ## Раз в 5 с: строка NET: в консоль (трафик полезной нагрузки и ENet с заголовками, боты в снапшотах).
 func _stats(delta: float) -> void:
+	if not verbose:
+		return
 	_stat_t += delta
 	if _stat_t < 5.0:
 		return
@@ -1101,11 +1195,10 @@ func _print_stats(dt: float) -> void:
 	_stat_in = bytes_in
 	_stat_bots = bot_recs
 	var puppets := 0
-	if is_client():
-		for e in Game.enemies:
-			if is_instance_valid(e) and e.puppet and e.alive():
-				puppets += 1
-	print("NET: %s игроков %d, товарищей %d, ботов %d (кукол живых %d), записей ботов %.0f/с, выход %.0f Б/с, вход %.0f Б/с (ENet %.0f/%.0f Б/с)" % [
+	for e in Game.enemies:
+		if is_instance_valid(e) and e.alive():
+			puppets += 1
+	print("NET: %s игроков %d, товарищей %d, ботов %d (живых %d), записей ботов %.0f/с, выход %.0f Б/с, вход %.0f Б/с (ENet %.0f/%.0f Б/с)" % [
 		role(), players.size(), avatars.size(), Game.enemies.size(), puppets, db / dt, dout / dt, din / dt, enet_rate_out, enet_rate_in])
 
 

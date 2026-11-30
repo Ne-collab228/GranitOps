@@ -62,6 +62,9 @@ func noise(pos: Vector3, radius: float) -> void:
 
 ## Квадрат расстояния до ближайшей цели ботов (живой или нет — для прореживания ИИ).
 func nearest_target_d2(pos: Vector3) -> float:
+	if targets.size() == 1:
+		var t0: Variant = targets[0]
+		return pos.distance_squared_to((t0 as Node3D).global_position) if is_instance_valid(t0) else 1.0e12
 	var best := 1.0e12
 	for t in targets:
 		if is_instance_valid(t):

@@ -261,12 +261,18 @@ func _host() -> void:
 		return
 	var av0: Vector3 = (_avatar() as Node3D).global_position
 	var box := {"best": 0.0}
-	if not await _need("аватар клиента двигается", func():
+	# строка «ушёл на N м» раньше считалась до ожидания (всегда 0.0) — теперь после, и FAIL, если меньше 2 м
+	var moved: bool = await _wait(func():
 		var a: Variant = _avatar()
 		if a == null:
 			return false
 		box.best = maxf(box.best, ((a as Node3D).global_position - av0).length())
-		return box.best >= 2.5, 60.0, "ушёл на %.1f м" % box.best):
+		return box.best >= 2.5, 60.0)
+	if moved and float(box.best) >= 2.0:
+		_ok("аватар клиента двигается", "ушёл на %.1f м" % float(box.best))
+	else:
+		if not finished:
+			_fail("аватар клиента двигается", "ушёл только на %.1f м за 60 с" % float(box.best))
 		return
 	# выстрелы клиента: бот должен умереть у хоста
 	var tg: Variant = await _expect("target", 90.0)

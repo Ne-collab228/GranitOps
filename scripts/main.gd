@@ -230,6 +230,7 @@ func _process(delta: float) -> void:
 func spawn_enemy(sp: Dictionary) -> Enemy:
 	var e := Enemy.new()
 	e.puppet = Net.is_client()
+	e.net_idx = Game.enemies.size()
 	e.setup(sp)
 	world.add_child(e)
 	Game.enemies.append(e)
@@ -248,7 +249,7 @@ func _net_start() -> void:
 	var w: Dictionary = {}
 	if Net.is_host():
 		await Net.host_wait_loaded()
-		if not Net.online:
+		if not is_inside_tree() or not Net.online:
 			return
 		var sp: Array = level.random_spawn() if not Game.test_mode() else [level.spawn_point, 0.0]
 		w = {"seed": randi() % 2000000000 + 1, "spawn": sp[0], "yaw": float(sp[1]), "fixed": Game.test_mode()}
@@ -258,6 +259,8 @@ func _net_start() -> void:
 		var t := 0.0
 		while Net.world.is_empty():
 			await get_tree().process_frame
+			if not is_inside_tree():
+				return
 			t += get_process_delta_time()
 			if not Net.online or not Net.match_pending:
 				return  # отвал хоста: лобби само покажет сообщение и вернёт в меню

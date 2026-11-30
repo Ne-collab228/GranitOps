@@ -2410,11 +2410,17 @@ func spawn_vehicles(parent: Node) -> void:
 		_place_vehicle(parent, kinds[r.randi() % kinds.size()], r.randi(), p.x, p.z, float(s[1]), r)
 	# свободная машина у точки появления игрока — на большой карте до целей далеко
 	var pl: Player = Game.player
-	if pl and size > 800.0:
-		var away := Vector3(orbit_center.x - pl.global_position.x, 0, orbit_center.z - pl.global_position.z).normalized()
+	# сеть: от общей точки появления отряда, а не от своего места в строю (иначе разный расход ГСЧ — машины разойдутся)
+	var base := Vector3.INF
+	if Net.world.has("spawn"):
+		base = Net.world.spawn
+	elif pl:
+		base = pl.global_position
+	if base != Vector3.INF and size > 800.0:
+		var away := Vector3(orbit_center.x - base.x, 0, orbit_center.z - base.z).normalized()
 		var side := away.cross(Vector3.UP)
 		for k in 6:
-			var c := pl.global_position + side * (7.0 + k * 2.0) * (1.0 if k % 2 == 0 else -1.0) + away * 3.0
+			var c := base + side * (7.0 + k * 2.0) * (1.0 if k % 2 == 0 else -1.0) + away * 3.0
 			var ids := VehDefs.ids()
 			if _place_vehicle(parent, ids[r.randi() % ids.size()], r.randi(), c.x, c.z, atan2(-away.x, -away.z), r, 0.0) != null:
 				break

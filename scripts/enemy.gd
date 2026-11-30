@@ -104,6 +104,11 @@ var _n_from := Vector3.ZERO
 var _n_to := Vector3.ZERO
 var _n_t := 1.0
 var _n_got := false
+## Длительность сглаживания — измеренный интервал между снапшотами (на телефоне 30 FPS он плавает).
+var _n_dt := 0.1
+var _n_ms := 0
+## Сеть: номер в Game.enemies (одинаковый у хоста и клиентов), задаёт Main.spawn_enemy.
+var net_idx := -1
 
 
 func setup(sp: Dictionary) -> void:
@@ -1013,6 +1018,10 @@ func net_apply(pos: Vector3, yaw_: float, pitch: float, f: int) -> void:
 	_n_got = true
 	_n_to = pos
 	_n_t = 0.0
+	var now := Time.get_ticks_msec()
+	if _n_ms > 0:
+		_n_dt = clampf((now - _n_ms) / 1000.0, 0.05, 0.35)
+	_n_ms = now
 	target_yaw = yaw_
 	aim_pitch = pitch
 	var st := f & 3
@@ -1026,7 +1035,7 @@ func _puppet_step(delta: float) -> void:
 	if Game.player:
 		_far = state != St.COMBAT and global_position.distance_squared_to(Game.player.global_position) > 22500.0
 	if _n_t < 1.0:
-		_n_t = minf(1.0, _n_t + delta / 0.11)
+		_n_t = minf(1.0, _n_t + delta / _n_dt)
 		var np := _n_from.lerp(_n_to, _n_t)
 		velocity = (np - global_position) / maxf(delta, 0.001)
 		global_position = np

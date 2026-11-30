@@ -69,6 +69,8 @@ var _n_from := Transform3D()
 var _n_to := Transform3D()
 var _n_t := 1.0
 var _n_drive := false
+var _n_dt := 0.05
+var _n_ms := 0
 
 
 func setup(id: String, color_i: int, xf: Transform3D) -> void:
@@ -329,6 +331,10 @@ func net_apply(xf: Transform3D, spd: float, f: int) -> void:
 		_n_from = global_transform
 	_n_to = xf
 	_n_t = 0.0
+	var now := Time.get_ticks_msec()
+	if _n_ms > 0:
+		_n_dt = clampf((now - _n_ms) / 1000.0, 0.04, 0.3)
+	_n_ms = now
 	speed = spd
 	_n_drive = f & 1 != 0
 	_set_lod(LOD_DIST if _n_drive else PARK_LOD_DIST)
@@ -336,7 +342,7 @@ func net_apply(xf: Transform3D, spd: float, f: int) -> void:
 
 func _puppet_step(delta: float) -> void:
 	if _n_t < 1.0:
-		_n_t = minf(1.0, _n_t + delta / 0.07)
+		_n_t = minf(1.0, _n_t + delta / _n_dt)
 		global_transform = _n_from.interpolate_with(_n_to, _n_t)
 	if _n_drive and not dead:
 		Sfx.engine(get_instance_id(), global_position, clampf(absf(speed) / float(def.vmax), 0.0, 1.0), 0.5, -4.0)
@@ -449,13 +455,26 @@ func _ram(_delta: float) -> void:
 			if killed and player != null:
 				player.on_hit_enemy({"zone": "body", "killed": true}, 0.0)
 			Sfx.play_at("hit_body", (e as Enemy).global_position + Vector3(0, 1, 0), 0.0, 0.8, 8.0, 80.0)
+	if not ai:
+		return
 	var p: Player = Game.player
-	if p and not p.dead and p.vehicle == null and ai:
+	if p and not p.dead and p.vehicle == null:
 		var rp: Vector3 = inv * p.global_position
 		if absf(rp.x) < bb.size.x * 0.5 + 0.4 and absf(rp.z) < reach and rp.y > -1.0 and rp.y < 2.0:
 			if int(_hit_cool.get(p, 0)) <= now:
 				_hit_cool[p] = now + 800
 				p.take_damage(v * v * 1.2, global_position)
+	if Net.in_match and Net.is_host():
+		# товарищи по сети: удар ИИ-машиной — урон шлёт хост
+		for id in Net.avatars:
+			var av: NetAvatar = Net.avatars[id]
+			if not is_instance_valid(av) or av.dead or av.vehicle != null:
+				continue
+			var ra: Vector3 = inv * av.global_position
+			if absf(ra.x) < bb.size.x * 0.5 + 0.4 and absf(ra.z) < reach and ra.y > -1.0 and ra.y < 2.0:
+				if int(_hit_cool.get(av, 0)) <= now:
+					_hit_cool[av] = now + 800
+					Net.damage_peer(int(id), v * v * 1.2, global_position)
 
 
 # ------------------------------------------------------------------ повреждения
