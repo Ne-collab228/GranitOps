@@ -320,6 +320,8 @@ func _integrate_forces(state: PhysicsDirectBodyState3D) -> void:
 	var sum := Vector3.ZERO
 	var at := Vector3.ZERO
 	for i in n:
+		if state.get_contact_collider_object(i) is CharacterBody3D:
+			continue  # игрок/солдат (кинематическое тело) — выталкивание даёт огромный «удар»; наезд считает _ram
 		var imp := state.get_contact_impulse(i)
 		sum += imp
 		if imp.length() > at.length():
@@ -463,7 +465,8 @@ func _predict(age: float) -> Transform3D:
 func _puppet_step(delta: float) -> void:
 	if _n_got:
 		# счисление не дольше ~3 интервалов пакетов (потери) — дальше стоим на последнем прогнозе
-		var age := minf((Time.get_ticks_msec() - _n_rx) / 1000.0, maxf(0.25, _n_int * 3.0)) + _lead()
+		# (короче — меньше «проезд сквозь стену» перед поправкой, когда машина у хоста врезалась)
+		var age := minf((Time.get_ticks_msec() - _n_rx) / 1000.0, maxf(0.15, _n_int * 3.0)) + _lead()
 		var pred := _predict(age)
 		# ошибка гаснет за ~1.5 интервала пакетов: при редких пакетах — мягче, при частых — точнее
 		var tau := clampf(_n_int * 1.5, 0.05, 0.3)

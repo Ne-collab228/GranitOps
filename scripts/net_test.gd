@@ -347,6 +347,9 @@ func _host_vehicle() -> bool:
 		_fail("машина: посадка клиента", "номер %d вне списка" % idx)
 		return false
 	var v: Vehicle = Game.vehicles[idx]
+	# боты после перестрелки клиента бьют по машине — в тесте корпус прочный (проверяется сеть, а не живучесть)
+	v.hp_max = 1e6
+	v.hp = 1e6
 	if not await _need("водитель-клиент за рулём у хоста", func():
 		var a: Variant = _avatar()
 		return a != null and a.vehicle == v and v.net_driver == cid and v.seats[0] == cid, 15.0, "машина #%d %s" % [idx, v.vid]):
@@ -362,7 +365,11 @@ func _host_vehicle() -> bool:
 	_ok("хост садится пассажиром", "место %d, места %s" % [p.seat, str(v.seats)])
 	_send("host_in", {"seat": p.seat})
 	var p0 := v.global_position
+	# тот же путь у хоста (настоящая физика) — для сравнения дрожания с клиентской куклой
+	var hs := {"pts": PackedVector3Array(), "tms": PackedFloat32Array(), "on": true}
+	_sample_host(v, hs)
 	var dr: Variant = await _expect("drove", 60.0)
+	hs.on = false
 	if dr == null or bool(dr.get("fail", false)):
 		_fail("машина едет по вводу клиента", "клиент: машина не едет; у хоста %s" % v.ai_debug())
 		return false
@@ -370,7 +377,13 @@ func _host_vehicle() -> bool:
 	if moved < 3.0:
 		_fail("машина едет по вводу клиента", "у хоста машина сдвинулась на %.1f м" % moved)
 		return false
+	var hj := _jitter(hs.pts, hs.tms)
 	_ok("машина едет по вводу клиента", "у хоста %.1f м, у клиента %.1f м, рывок кадра у клиента %.2f м (средний шаг %.3f м)" % [moved, float(dr.dist), float(dr.jmax), float(dr.javg)])
+	# дрожание куклы у клиента не должно заметно превышать дрожание самой физики (удары, подвеска) у хоста
+	if float(dr.jit) > hj.x + 0.3:
+		_fail("плавность машины у клиента", "дрожание у клиента %.2f м, у хоста %.2f м" % [float(dr.jit), hj.x])
+		return false
+	_ok("плавность машины у клиента", "дрожание у клиента %.3f м (среднее %.3f), у хоста %.3f м (среднее %.3f)" % [float(dr.jit), float(dr.jit_avg), hj.x, hj.y])
 	var dhost := p.global_position.distance_to(v.global_position)
 	if dhost > 3.0:
 		_fail("пассажир-хост едет с машиной", "до машины %.1f м" % dhost)
@@ -395,6 +408,19 @@ func _host_vehicle() -> bool:
 	return true
 
 
+func _sample_host(v: Vehicle, hs: Dictionary) -> void:
+	var t := 0.0
+	var pts := PackedVector3Array()
+	var tms := PackedFloat32Array()
+	while hs.on and not finished and is_instance_valid(v):
+		await get_tree().process_frame
+		t += get_process_delta_time()
+		pts.append(v.get_global_transform_interpolated().origin)
+		tms.append(t)
+		hs.pts = pts  # упакованные массивы копируются по значению — отдавать каждый кадр
+		hs.tms = tms
+
+
 ## Дрожание пути: отклонение точки от прямой между точками за 0.1 с до и после (макс, среднее), м.
 func _jitter(pts: PackedVector3Array, tms: PackedFloat32Array) -> Vector2:
 	var mx := 0.0
@@ -411,6 +437,8 @@ func _jitter(pts: PackedVector3Array, tms: PackedFloat32Array) -> Vector2:
 			continue
 		var k := (tms[i] - tms[a]) / (tms[b] - tms[a])
 		var d := pts[i].distance_to(pts[a].lerp(pts[b], k))
+		if d > mx and OS.has_environment("NETTEST_JDEBUG"):
+			print("JIT t=%.3f d=%.3f" % [tms[i], d])
 		mx = maxf(mx, d)
 		sum += d
 		n += 1
@@ -598,7 +626,7 @@ func _vehicle_step(p: Player) -> void:
 		var a: Variant = _avatar()
 		return a != null and a.vehicle == best and best.seat_of(1) == 1 and a.visible, 10.0):
 		return
-	# езда: газ 4 с (упёрлись — назад); у клиента машина — кукла по снапшотам хоста; рывки — шаг между кадрами
+	# езда: полгаза 4 с (не разбиться о препятствие на полной скорости; упёрлись — назад); у клиента машина — кукла по снапшотам хоста; рывки — шаг между кадрами
 	var dist := 0.0
 	var steps := PackedFloat32Array()
 	var pts := PackedVector3Array()
@@ -610,7 +638,7 @@ func _vehicle_step(p: Player) -> void:
 		pts.clear()
 		tms.clear()
 		var t := 0.0
-		p.t_move = Vector2(0.15, gear)
+		p.t_move = Vector2(0.0, gear * 0.4)
 		while t < 4.0 and not finished:
 			await get_tree().process_frame
 			var dt := get_process_delta_time()
@@ -635,15 +663,16 @@ func _vehicle_step(p: Player) -> void:
 		jsum += x
 	var javg := jsum / maxf(1.0, steps.size())
 	var jit := _jitter(pts, tms)
+	if best.dead:
+		_send("drove", {"fail": true})
+		_fail("машина едет (у клиента)", "машина разбилась (hp %.0f)" % best.hp)
+		return
 	if dist < 3.0:
 		_send("drove", {"fail": true})
 		_fail("машина едет (у клиента)", "сдвинулась на %.1f м (вперёд и назад)" % dist)
 		return
 	_ok("машина едет (у клиента)", "%.1f м, кадров %d, шаг средний %.3f м, макс %.3f м; дрожание (отклонение от сглаженного пути ±0.1 с) макс %.3f м, среднее %.3f м" % [dist, steps.size(), javg, jmax, jit.x, jit.y])
-	if jit.x > 0.25:
-		_fail("плавность машины у клиента", "дрожание %.2f м > 0.25 м" % jit.x)
-		return
-	_send("drove", {"dist": dist, "jmax": jmax, "javg": javg})
+	_send("drove", {"dist": dist, "jmax": jmax, "javg": javg, "jit": jit.x, "jit_avg": jit.y})
 	if await _expect("host_out", 30.0) == null:
 		_fail("пассажир-хост вышел", "сообщения host_out нет")
 		return
