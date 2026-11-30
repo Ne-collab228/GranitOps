@@ -425,6 +425,7 @@ func begin() -> void:
 @rpc("any_peer", "call_remote", "reliable")
 func _c_ready() -> void:
 	_ready_peers[multiplayer.get_remote_sender_id()] = true
+	_veh_sync(multiplayer.get_remote_sender_id())
 
 
 ## Клиент: событие хоста пришло до своего begin() — отложить (true). Вне матча — отбросить (false и не в матче).
@@ -1141,6 +1142,8 @@ func _damage(dmg: float, from: Vector3) -> void:
 ## Клиент: ждём ответа хоста на просьбу сесть (номер машины, −1 — нет) и время просьбы.
 var _veh_req := -1
 var _veh_req_ms := 0
+## Клиент: номер последней просьбы — хост возвращает его в ответе (_v_seats), запоздалый ответ на старую не сажает.
+var _veh_req_n := 0
 var _rtt_ms := 0
 var _rtt_at := 0
 const VEH_PER_PKT := 30  ## 5 + 30 × 35 = 1055 байт — меньше MTU
@@ -1168,11 +1171,12 @@ func request_enter(v: Vehicle) -> void:
 		return  # ответ ещё в пути — не повторять
 	_veh_req = v.net_id
 	_veh_req_ms = now
-	_c_veh_req.rpc_id(1, v.net_id)
+	_veh_req_n += 1
+	_c_veh_req.rpc_id(1, v.net_id, _veh_req_n)
 
 
 @rpc("any_peer", "call_remote", "reliable")
-func _c_veh_req(vi: int) -> void:
+func _c_veh_req(vi: int, req: int) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if not in_match or vi < 0 or vi >= Game.vehicles.size():
 		return
@@ -1191,24 +1195,33 @@ func _c_veh_req(vi: int) -> void:
 	if why == "" and s < 0:
 		why = "Свободных мест нет"
 	if why != "":
-		_v_deny.rpc_id(id, vi, why)
+		_v_deny.rpc_id(id, vi, why, req)
 		return
-	host_take_seat(v, s, id)
+	host_take_seat(v, s, id, req)
 
 
-## Хост: занять место s машины v за peer (1 — сам хост) и разослать места.
-func host_take_seat(v: Vehicle, s: int, peer: int) -> void:
+## Хост: занять место s машины v за peer (1 — сам хост) и разослать места (req — номер просьбы клиента).
+func host_take_seat(v: Vehicle, s: int, peer: int, req := 0) -> void:
 	v.seats[s] = peer
 	if s == 0 and peer != 1:
 		v.net_set_driver(peer)
 	_log("машина #%d: место %d — peer %d" % [v.net_id, s, peer])
-	_send_seats(v)
+	_send_seats(v, peer, req)
 
 
-func _send_seats(v: Vehicle) -> void:
+## Хост → все: места машины; who/req — кому и на какую просьбу это ответ (0 — просто изменение).
+func _send_seats(v: Vehicle, who := 0, req := 0) -> void:
 	if in_match and is_host():
-		bytes_out += 8 + Vehicle.SEATS * 4
-		_v_seats.rpc(v.net_id, v.seats)
+		bytes_out += 16 + Vehicle.SEATS * 4
+		_v_seats.rpc(v.net_id, v.seats, who, req)
+
+
+## Хост: клиент вошёл в бой (_c_ready) — прислать занятые места всех машин (посадки до его готовности).
+func _veh_sync(id: int) -> void:
+	for v in Game.vehicles:
+		if is_instance_valid(v) and v.seats != PackedInt32Array([0, 0, 0, 0]):
+			bytes_out += 16 + Vehicle.SEATS * 4
+			_v_seats.rpc_id(id, v.net_id, v.seats, 0, 0)
 
 
 ## Хост: машина, в которой сидит peer (null — пешком).
@@ -1232,8 +1245,8 @@ func _free_seat(v: Vehicle, peer: int) -> void:
 
 
 @rpc("authority", "call_remote", "reliable")
-func _v_deny(vi: int, why: String) -> void:
-	if _veh_req == vi:
+func _v_deny(vi: int, why: String, req: int) -> void:
+	if _veh_req == vi and req == _veh_req_n:
 		_veh_req = -1
 	if in_match and Game.hud:
 		Game.hud.show_message(why, 2.5)
@@ -1241,9 +1254,9 @@ func _v_deny(vi: int, why: String) -> void:
 
 ## Все: места машины vi (от хоста). Клиент садится по ответу на свою просьбу или выходит, если его места нет.
 @rpc("authority", "call_remote", "reliable")
-func _v_seats(vi: int, st: PackedInt32Array) -> void:
-	bytes_in += 8 + st.size() * 4
-	if _defer(_v_seats.bind(vi, st)):
+func _v_seats(vi: int, st: PackedInt32Array, who: int, req: int) -> void:
+	bytes_in += 16 + st.size() * 4
+	if _defer(_v_seats.bind(vi, st, who, req)):
 		return
 	if not in_match or vi < 0 or vi >= Game.vehicles.size() or st.size() != Vehicle.SEATS:
 		return
@@ -1257,7 +1270,7 @@ func _v_seats(vi: int, st: PackedInt32Array) -> void:
 	if p.vehicle == v and k < 0:
 		p.exit_vehicle(true)  # хост снял с места
 	elif p.vehicle == null and k >= 0:
-		if _veh_req == vi and not p.dead and not v.dead:
+		if who == my_id() and req == _veh_req_n and _veh_req == vi and not p.dead and not v.dead:
 			_veh_req = -1
 			p.board(v, k)
 		else:
