@@ -9,6 +9,10 @@ var menu_cam: Camera3D
 var cam_t := 0.0
 var paused := false
 var ended := false
+## Карта, построенная в этом Main (Settings.data.map другой — нужна полная перезагрузка сцены).
+var map_id := 0
+var _built := false
+var _restarting := false
 
 
 func _ready() -> void:
@@ -36,7 +40,7 @@ func _ready() -> void:
 	# сетевой автотест: узел в корне дерева переживает перезагрузку сцены при старте матча
 	if Game.arg_prefix("--nettest") and get_tree().root.get_node_or_null("NetTest") == null:
 		get_tree().root.add_child.call_deferred(NetTest.new())
-	var map_id := int(Settings.data.map)
+	map_id = int(Settings.data.map)
 	# --map=N действует только при первом запуске: выбор в меню (перезагрузка сцены) его перекрывает
 	for a in args:
 		if a.begins_with("--map=") and not Engine.has_meta("map_arg_done"):
@@ -91,6 +95,13 @@ func _ready() -> void:
 	_orbit(0.0)
 	Sfx.set_map(map_id)
 	Sfx.loop("wind", true, -9.0)
+	_built = true
+	if Engine.has_meta("rt_hard"):
+		# --restarttest: замер полной перезагрузки сцены (старт отсчёта — в _restarttest)
+		print("RESTARTTEST: полная перезагрузка до меню %d мс" % (Time.get_ticks_msec() - int(Engine.get_meta("rt_hard"))))
+		Engine.remove_meta("rt_hard")
+		get_tree().quit()
+		return
 	if Game.arg_prefix("--walkshot"):
 		_walkshot()
 		return
@@ -105,7 +116,7 @@ func _ready() -> void:
 		# сетевой матч (Net.start_match → перезагрузка сцены): ждём всех, общий мир от хоста
 		Game.autostart = false
 		_net_start()
-	elif Game.autostart or "--play" in args or "--test" in args or "--touchtest" in args or (Game.test_mode() and not Game.arg_prefix("--nettest")) or "--leaktest" in args or "--vehtest" in args or "--roadcheck" in args:
+	elif Game.autostart or "--play" in args or "--test" in args or "--touchtest" in args or (Game.test_mode() and not Game.arg_prefix("--nettest")) or "--leaktest" in args or "--restarttest" in args or "--vehtest" in args or "--roadcheck" in args:
 		Game.autostart = false
 		start_mission()
 		if "--test" in args:
@@ -114,6 +125,8 @@ func _ready() -> void:
 			_soak()
 		elif "--touchtest" in args:
 			_touchtest()
+		elif "--restarttest" in args:
+			_restarttest()
 		elif Game.leaktest or "--leaktest" in args:
 			Game.leaktest = false
 			_leaktest()
@@ -390,9 +403,12 @@ func _back() -> void:
 		toggle_pause()
 
 
+## Перезапуск: та же карта — «мягко» (мир не перестраивается, без экрана загрузки), иначе перезагрузка сцены.
 func restart(autostart: bool) -> void:
 	if not is_inside_tree():
 		return  # сцена уже перезагружается (старый Main вне дерева) — новый Main сам пойдёт по Net.match_pending
+	if _restarting:
+		return
 	if autostart and Net.online and Net.in_match:
 		# сеть: «Заново» у хоста — новый матч для всех; у клиента — выход в меню (сессия закроется).
 		# (Net._match сам перезагружает сцену при in_match = false — сюда не попадает)
@@ -400,6 +416,14 @@ func restart(autostart: bool) -> void:
 			Net.start_match(int(Settings.data.map))
 			return
 		autostart = false
+	# мягкий путь только для той же карты; тест памяти и отладка --hardrestart идут через полную перезагрузку
+	if _built and int(Settings.data.map) == map_id and not Game.leaktest and not "--hardrestart" in OS.get_cmdline_user_args():
+		await _soft_restart(autostart)
+		return
+	_hard_restart(autostart)
+
+
+func _hard_restart(autostart: bool) -> void:
 	Game.autostart = autostart
 	Game.playing = false
 	Sfx.stop_all()
@@ -407,6 +431,84 @@ func restart(autostart: bool) -> void:
 	Game.ui_lock = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	get_tree().reload_current_scene()
+
+
+## Снять бой, не трогая карту: игрок, боты, машины, пули, гранаты, подсумки, эффекты, миссия, интерфейс, цели в уровне.
+func _soft_restart(autostart: bool) -> void:
+	_restarting = true
+	var t0 := Time.get_ticks_msec()
+	Game.playing = false
+	paused = false
+	ended = false
+	Sfx.stop_all()
+	get_tree().paused = false
+	Game.ui_lock = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_thermal_off()
+	# всё, что бой добавил в мир (игрок, боты, машины, экипаж, гранаты, миссия, подсумки, аватары товарищей…)
+	var keep: Array = [level, Game.fx, Game.ballistics, menu_cam]
+	for c in world.get_children():
+		if c in keep or c is FarCrowd:
+			continue
+		_drop_node(c)
+	if hud != null and is_instance_valid(hud):
+		_drop_node(hud)
+	hud = null
+	Game.player = null
+	Game.hud = null
+	Game.mission = null
+	Game.enemies.clear()
+	Game.vehicles.clear()
+	Game.pickups.clear()
+	Game.targets.clear()
+	Game.reset_stats()
+	Game.fx.reset()
+	Game.ballistics.reset()
+	level.reset_objectives()
+	level.world_seed = 0
+	menu_cam.make_current()
+	freeze_3d(false)
+	menu.show_panel("")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	# мёртвые аватары из реестра сети (Net._match чистит словарь сам, Net.leave — тоже; на всякий случай)
+	for id in Net.avatars.keys():
+		if not is_instance_valid(Net.avatars[id]) or not (Net.avatars[id] as Node).is_inside_tree():
+			Net.avatars.erase(id)
+	cam_t = 0.0
+	_orbit(0.0)
+	Sfx.set_map(map_id)
+	Sfx.loop("wind", true, -9.0)
+	Settings.apply()
+	Engine.max_fps = int(Settings.data.fps_cap)
+	_restarting = false
+	if Net.match_pending and Net.online:
+		menu.set_loading("ожидание игроков")
+		menu.show_panel("loading")
+		_net_start()
+	elif autostart:
+		start_mission()
+		if _soak_arg() > 0:
+			_soak()
+	else:
+		if not Game.arg_prefix("--nettest"):
+			await freeze_3d(true)
+		menu.show_panel("main")
+		if Game.arg_prefix("--nettest"):
+			Engine.set_meta("nettest_menu", true)
+	_last_restart_ms = Time.get_ticks_msec() - t0
+	if "--restarttest" in OS.get_cmdline_user_args() or "--perf" in OS.get_cmdline_user_args():
+		print("RESTART: мягкий, %d мс (%s)" % [_last_restart_ms, "в бой" if autostart else "в меню"])
+
+
+var _last_restart_ms := 0
+
+
+## Убрать узел сразу (не ждать конца кадра), освободить в конце кадра.
+func _drop_node(n: Node) -> void:
+	n.process_mode = Node.PROCESS_MODE_DISABLED
+	n.get_parent().remove_child(n)
+	n.queue_free()
 
 
 func on_player_dead() -> void:
@@ -418,7 +520,10 @@ func on_player_dead() -> void:
 			hud.show_message("Вы погибли. Бой продолжают товарищи", 6.0)
 		return
 	ended = true
+	var pl := Game.player
 	await get_tree().create_timer(2.2).timeout
+	if Game.player != pl or not is_inside_tree():
+		return  # за это время бой закрыт (мягкий перезапуск)
 	finish(false)
 
 
@@ -649,6 +754,86 @@ func _touchtest() -> void:
 	get_tree().quit()
 
 
+# ------------------------------------------------------------------ проверка мягкого перезапуска (--restarttest)
+func _rt_stats() -> Dictionary:
+	return {"nodes": int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT)), "obj": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
+		"res": int(Performance.get_monitor(Performance.OBJECT_RESOURCE_COUNT)), "orph": int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)),
+		"mem": Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0}
+
+
+func _rt_print(tag: String, st: Dictionary) -> void:
+	print("RESTARTTEST: %s nodes=%d obj=%d res=%d orphans=%d mem=%.1fMB" % [tag, st.nodes, st.obj, st.res, st.orph, st.mem])
+
+
+## Бой на секунды: бессмертный игрок гоняется за ботами, стреляет, бросает гранаты, подрывает цель.
+func _rt_combat(sec: float) -> void:
+	var p: Player = Game.player
+	var t_end := Time.get_ticks_msec() + int(sec * 1000.0)
+	var f := 0
+	var blown := false
+	while Time.get_ticks_msec() < t_end:
+		await get_tree().process_frame
+		if not is_instance_valid(p) or Game.player != p:
+			return
+		f += 1
+		p.hp = 100000.0
+		var live: Array = Game.enemies.filter(func(x): return is_instance_valid(x) and x.alive())
+		if live.is_empty():
+			continue
+		var e: Enemy = live[(f / 120) % live.size()]
+		if f % 120 == 1:
+			p.global_position = _test_hop(e.global_position + Vector3(randf_range(-6, 6), 0.0, randf_range(10, 16)))
+		_aim(p, e.global_position + Vector3(0, 1.2, 0))
+		p.t_fire = (f % 40) < 25
+		if f % 300 == 0:
+			p.weapons.refill()
+		if f % 150 == 100:
+			p.weapons.throw_grenade()
+		if not blown and f > 60:
+			blown = true
+			for o in Game.mission.objectives:
+				if String(o.id) != "lz":
+					Game.mission._explode(String(o.id), o.pos)
+					o.done = true
+					break
+	p.t_fire = false
+
+
+func _restarttest() -> void:
+	var fails: Array = []
+	var base: Dictionary = {}
+	var soft_ms: Array = []
+	for cyc in 6:
+		await _rt_combat(10.0)
+		if not is_instance_valid(Game.player):
+			fails.append("игрок исчез в цикле %d" % cyc)
+			break
+		var last := cyc == 5
+		await restart(not last)
+		await _frames(30)
+		soft_ms.append(_last_restart_ms)
+		var st := _rt_stats()
+		_rt_print("цикл %d (%s)" % [cyc, "меню" if last else "в бой"], st)
+		if not level.objectives_pristine():
+			fails.append("цель миссии не вернулась в исходное состояние (цикл %d)" % cyc)
+		if st.orph > 0:
+			fails.append("orphans=%d (цикл %d)" % [st.orph, cyc])
+		if cyc == 0:
+			base = st
+		elif cyc < 5:
+			if st.nodes > base.nodes * 1.02 + 2:
+				fails.append("узлы %d > %d (+2%%) в цикле %d" % [st.nodes, base.nodes, cyc])
+			if st.obj > base.obj * 1.02 + 20:
+				fails.append("объекты %d > %d (+2%%) в цикле %d" % [st.obj, base.obj, cyc])
+	print("RESTARTTEST: мягкий перезапуск, мс: ", soft_ms)
+	print("RESTARTTEST: ", "PASS" if fails.is_empty() else "FAIL " + "; ".join(fails))
+	if "--hardcmp" in OS.get_cmdline_user_args():
+		Engine.set_meta("rt_hard", Time.get_ticks_msec())
+		_hard_restart(false)
+		return
+	get_tree().quit()
+
+
 # ------------------------------------------------------------------ долгий прогон (--soak=<сек>)
 func _soak_arg() -> int:
 	for a in OS.get_cmdline_user_args():
@@ -699,7 +884,7 @@ func _soak() -> void:
 		var live: Array = Game.enemies.filter(func(x): return is_instance_valid(x) and x.alive())
 		if live.is_empty():
 			_soak_log("restart")
-			restart(true)
+			await restart(true)  # мягкий перезапуск; новый _soak запускается из него
 			return
 		var e: Enemy = live[idx % live.size()]
 		if now - hop_t > 15000:

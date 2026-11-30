@@ -184,6 +184,7 @@ func build(bake := false) -> void:
 	progress.emit("Навигация")
 	await get_tree().process_frame
 	await _setup_navigation(bake)
+	snapshot_objectives()
 	apply_quality()
 
 
@@ -226,6 +227,77 @@ func briefing() -> String:
 
 func destroy_objective(_key: String) -> void:
 	pass
+
+
+## Узлы, которые меняет destroy_objective (карты дополняют список; _burn добавляется здесь).
+func _objective_nodes() -> Array:
+	var out: Array = []
+	if intel_node:
+		out.append(intel_node)
+	for k in _burn:
+		out.append_array(_burn[k])
+	return out
+
+
+const _OBJ_FLAGS := ["radar_alive", "relay_alive", "beacon_alive"]
+var _obj_snap: Array = []
+var _obj_flag_snap := {}
+
+
+## Запомнить исходное состояние целей миссии (в конце build): подрыв меняет материалы, видимость и положение узлов.
+func snapshot_objectives() -> void:
+	_obj_snap.clear()
+	var seen := {}
+	var stack: Array = _objective_nodes()
+	while not stack.is_empty():
+		var n: Variant = stack.pop_back()
+		if n == null or not is_instance_valid(n) or seen.has(n):
+			continue
+		seen[n] = true
+		var d := {"node": n}
+		if n is Node3D:
+			d["visible"] = (n as Node3D).visible
+			d["xf"] = (n as Node3D).transform
+		if n is GeometryInstance3D:
+			d["mat"] = (n as GeometryInstance3D).material_override
+		_obj_snap.append(d)
+		for c in (n as Node).get_children():
+			stack.append(c)
+	_obj_flag_snap.clear()
+	for f in _OBJ_FLAGS:
+		if f in self:
+			_obj_flag_snap[f] = get(f)
+
+
+## Все цели в исходном состоянии (для проверок).
+func objectives_pristine() -> bool:
+	for d in _obj_snap:
+		var n: Variant = d.node
+		if not is_instance_valid(n):
+			continue
+		if n is Node3D and ((n as Node3D).visible != d.visible or not (n as Node3D).position.is_equal_approx((d.xf as Transform3D).origin)):  # поворот не сверяем: антенны вертятся
+			return false
+		if n is GeometryInstance3D and (n as GeometryInstance3D).material_override != d.mat:
+			return false
+	for f in _obj_flag_snap:
+		if get(f) != _obj_flag_snap[f]:
+			return false
+	return true
+
+
+## Вернуть цели миссии в исходное состояние (мягкий перезапуск без перестройки карты).
+func reset_objectives() -> void:
+	for d in _obj_snap:
+		var n: Variant = d.node
+		if not is_instance_valid(n):
+			continue
+		if n is Node3D:
+			(n as Node3D).visible = d.visible
+			(n as Node3D).transform = d.xf
+		if n is GeometryInstance3D:
+			(n as GeometryInstance3D).material_override = d.mat
+	for f in _obj_flag_snap:
+		set(f, _obj_flag_snap[f])
 
 
 ## Точки обзора для замера/скриншотов (-- --bench [--viewshot]): [[название, откуда (y — над землёй), куда смотреть]].

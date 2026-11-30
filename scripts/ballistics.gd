@@ -72,6 +72,16 @@ func fire(origin: Vector3, dir: Vector3, speed: float, dmg: float, shooter: Node
 		b.tracer.visible = false
 
 
+## Мягкий перезапуск: убрать все пули в полёте.
+func reset() -> void:
+	bullets.clear()
+	for t in _tracers:
+		t.visible = false
+	_ne.clear()
+	_np = PackedVector3Array()
+	_np_frame = -1
+
+
 func _physics_process(delta: float) -> void:
 	var t0_ := Time.get_ticks_usec()
 	_step_all(delta)

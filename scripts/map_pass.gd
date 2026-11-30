@@ -794,6 +794,14 @@ func _process(delta: float) -> void:
 		relay_dish.rotate_y(delta * 0.6)
 
 
+func _objective_nodes() -> Array:
+	var out: Array = super()
+	for n in [relay_dish, relay_node, relay_lamp, bridge_node]:
+		if n:
+			out.append(n)
+	return out
+
+
 func destroy_objective(key: String) -> void:
 	var burnt := Mats.flat(Color(0.05, 0.045, 0.04), 0.95)
 	if key == "relay":

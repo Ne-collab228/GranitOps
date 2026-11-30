@@ -12,6 +12,7 @@ var _flash_i := 0
 var _light: OmniLight3D
 var _light_t := 0.0
 var _time := 0.0
+var _base_children := 0
 
 
 func _ready() -> void:
@@ -66,6 +67,26 @@ func _ready() -> void:
 	_light.shadow_enabled = false
 	_light.visible = false
 	add_child(_light)
+	_base_children = get_child_count()
+
+
+## Мягкий перезапуск: погасить пулы, декали, вспышки и убрать огонь/дым, созданные в бою.
+func reset() -> void:
+	var kids := get_children()
+	for i in range(kids.size() - 1, _base_children - 1, -1):
+		kids[i].free()
+	for key in _pools:
+		for p in _pools[key][0]:
+			(p as CPUParticles3D).emitting = false
+	for d in _decals:
+		d.visible = false
+	_decal_i = 0
+	for i in _flashes.size():
+		_flashes[i].visible = false
+		_flash_off[i] = 0.0
+	_flash_i = 0
+	_light.visible = false
+	_light_t = 0.0
 
 
 func _make(key: String, count: int, c: Dictionary) -> void:

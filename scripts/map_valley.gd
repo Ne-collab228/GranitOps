@@ -847,6 +847,14 @@ func _process(delta: float) -> void:
 
 
 ## Разрушение цели после подрыва.
+func _objective_nodes() -> Array:
+	var out: Array = super()
+	for n in [radar_dish, radar_node, fuel_node, antenna_node, antenna_lamp]:
+		if n:
+			out.append(n)
+	return out
+
+
 func destroy_objective(key: String) -> void:
 	var burnt := Mats.flat(Color(0.05, 0.045, 0.04), 0.95)
 	if key == "radar":

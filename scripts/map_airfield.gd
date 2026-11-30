@@ -1746,6 +1746,14 @@ func _process(delta: float) -> void:
 		radar_rot.rotate_y(delta * 1.1)
 
 
+func _objective_nodes() -> Array:
+	var out: Array = super()
+	for n in [radar_rot]:
+		if n:
+			out.append(n)
+	return out
+
+
 func destroy_objective(key: String) -> void:
 	var burnt := Mats.flat(Color(0.05, 0.045, 0.04), 0.95)
 	if key == "radar":
