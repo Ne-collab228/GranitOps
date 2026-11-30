@@ -2416,7 +2416,7 @@ func spawn_vehicles(parent: Node) -> void:
 		base = Net.world.spawn
 	elif pl:
 		base = pl.global_position
-	if base != Vector3.INF and size > 800.0:
+	if base != Vector3.INF and (size > 800.0 or bool(Net.world.get("test_car", false))):
 		var away := Vector3(orbit_center.x - base.x, 0, orbit_center.z - base.z).normalized()
 		var side := away.cross(Vector3.UP)
 		for k in 6:

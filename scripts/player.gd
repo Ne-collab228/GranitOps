@@ -63,7 +63,12 @@ var _auto_hold := 0.0
 var _auto_fire := false
 ## Машина, за рулём которой игрок (null — пешком). Камера — от третьего лица, оружие спрятано.
 var vehicle: Vehicle
+## Место в машине: 0 — водитель, 1–3 — пассажир (только в сети; пассажир не рулит).
+var seat := 0
+## Ручной тормоз с сенсорной кнопки (в машине кнопка прыжка).
+var t_hand := false
 var _veh_interact_prev := true
+var _interact_lock := false
 var _veh_look_t := 0.0
 
 
@@ -106,10 +111,30 @@ func aim_point() -> Vector3:
 
 # ------------------------------------------------------------------ машина
 func enter_vehicle(v: Vehicle) -> void:
-	if vehicle or dead or not v.is_free():
+	if vehicle or dead:
 		return
+	if Net.in_match:
+		# сеть: место выдаёт хост (клиент просит и садится по ответу — Net._v_seats)
+		if Net.is_client():
+			Net.request_enter(v)
+			return
+		var s := v.free_seat()
+		if s < 0 or v.net_puppet:
+			return
+		Net.host_take_seat(v, s, 1)
+		board(v, s)
+		return
+	if not v.is_free():
+		return
+	board(v, 0)
+
+
+## Сесть на место s (0 — за руль). Проверки — у вызывающего (enter_vehicle / Net).
+func board(v: Vehicle, s: int) -> void:
 	vehicle = v
-	v.enter(self)
+	seat = s
+	if s == 0:
+		v.enter(self)
 	_set_crouch(false)
 	shape.disabled = true
 	collision_layer = 0
@@ -129,10 +154,17 @@ func exit_vehicle(_forced := false) -> void:
 		return
 	var v := vehicle
 	var pos := v.exit_point()
-	v.leave()
+	if seat == 0:
+		v.leave()
+	if Net.in_match:
+		Net.vehicle_left(v)
 	vehicle = null
+	seat = 0
+	t_hand = false
+	_edges.erase("jump")
+	_interact_lock = true
 	global_position = pos
-	velocity = v.linear_velocity * 0.3
+	velocity = (v._n_vel if v.net_puppet else v.linear_velocity) * 0.3
 	shape.disabled = false
 	collision_layer = Game.L_PLAYER
 	weapons.visible = not dead
@@ -148,8 +180,10 @@ func _vehicle_frame(delta: float) -> void:
 		exit_vehicle(true)
 		return
 	_read_input(delta)
-	v.steer_in = -in_move.x
-	v.throttle_in = in_move.y
+	if seat == 0:
+		v.steer_in = -in_move.x
+		v.throttle_in = in_move.y
+		v.hand_in = t_hand or Input.is_action_pressed("jump")
 	if in_interact and not _veh_interact_prev:
 		_veh_interact_prev = true
 		exit_vehicle()
@@ -259,6 +293,10 @@ func _read_input(delta: float) -> void:
 	_fire_prev = fire_now
 	in_ads = t_ads or (mouse_ok and Input.is_action_pressed("ads"))
 	in_interact = t_interact or Input.is_action_pressed("interact")
+	if _interact_lock:
+		# после выхода из машины кнопка ещё нажата — не сажать обратно, пока её не отпустят
+		_interact_lock = in_interact
+		in_interact = false
 	_crouch_hold = Input.is_action_pressed("crouch_hold")
 	# геймпад: правый стик
 	var rs := Vector2(Input.get_joy_axis(0, JOY_AXIS_RIGHT_X), Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y))

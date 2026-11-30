@@ -60,7 +60,7 @@ func _ready() -> void:
 
 func aim_point() -> Vector3:
 	if vehicle:
-		return vehicle.seat_pos()
+		return vehicle.global_transform * vehicle.seat_local(maxi(0, vehicle.seat_of(peer)))
 	return global_position + Vector3(0, (1.07 if crouching else 1.62) - 0.28, 0)
 
 
@@ -90,8 +90,18 @@ func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bo
 	sprinting = sprint_
 	if fired:
 		fired_t = minf(fired_t, 0.5)
+	if veh != vehicle:
+		if veh != null:
+			# в машине: сидит на своём месте, положение — от машины каждый кадр (_seat), без своей интерполяции
+			physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+		else:
+			physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_INHERIT
+			global_position = pos
+			_from = pos
+			_to = pos
+			_t = 1.0
+			reset_physics_interpolation()
 	vehicle = veh
-	visible = veh == null
 	var off := veh != null or dead_
 	if shape.disabled != off:
 		shape.disabled = off
@@ -123,6 +133,8 @@ func shot_fx() -> void:
 
 
 func _physics_process(delta: float) -> void:
+	if vehicle != null:
+		return
 	if _t < 1.0:
 		_t = minf(1.0, _t + delta / _dt)
 		global_position = _from.lerp(_to, _t)
@@ -133,4 +145,22 @@ func _physics_process(delta: float) -> void:
 
 func _process(delta: float) -> void:
 	fired_t += delta
+	if vehicle != null:
+		_seat()
 	_anim(delta)
+
+
+## Сидит в машине: голова на уровне места (поза — присед), смотрит по ходу машины.
+func _seat() -> void:
+	if not is_instance_valid(vehicle):
+		vehicle = null
+		return
+	var vxf := vehicle.get_global_transform_interpolated()
+	var k := maxi(0, vehicle.seat_of(peer))
+	global_position = vxf * vehicle.seat_local(k) - Vector3(0, 1.1, 0)
+	var f := -vxf.basis.z
+	yaw = atan2(-f.x, -f.z)
+	target_yaw = yaw
+	pivot.rotation.y = yaw
+	want_crouch = true
+	velocity = Vector3.ZERO

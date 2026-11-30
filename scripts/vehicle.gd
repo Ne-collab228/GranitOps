@@ -62,15 +62,34 @@ var _air_vy := 0.0
 var _was_air := false
 ## Сеть: номер в Game.vehicles (одинаковый у всех — расстановка по общему сиду).
 var net_id := -1
-## Сеть, клиент: машина-кукла — физики и ИИ нет, положение из снапшотов хоста (Net._s_veh).
-## Этап 2: водитель-клиент (ввод → хост), посадка через Net.request_enter.
+## Сеть, клиент: машина-кукла — физики и ИИ нет, положение из снапшотов хоста (Net._s_veh):
+## счисление пути по присланной скорости (+ упреждение на полпинга у своей машины) и плавное гашение ошибки
+## за время, зависящее от измеренного интервала пакетов (метки времени хоста).
 var net_puppet := false
-var _n_from := Transform3D()
-var _n_to := Transform3D()
-var _n_t := 1.0
+## Кукла: сесть нельзя (ИИ за рулём или все места заняты) — mission.gd не предлагает «Сесть».
 var _n_drive := false
-var _n_dt := 0.05
-var _n_ms := 0
+## Кукла: за рулём кто-то есть (звук двигателя, ближний LOD).
+var _n_driven := false
+var _n_ai := false
+var _n_pos := Vector3.ZERO
+var _n_rot := Quaternion.IDENTITY
+var _n_vel := Vector3.ZERO
+var _n_ang := Vector3.ZERO
+var _n_rx := 0          # мс (локально), когда пришёл последний снапшот
+var _n_host_ms := -1    # метка времени хоста последнего снапшота
+var _n_int := 0.05      # средний интервал пакетов (по меткам хоста), с
+var _n_off_p := Vector3.ZERO
+var _n_off_r := Quaternion.IDENTITY
+var _n_got := false
+## Места (сеть): peer id по местам (0 — водитель, 1 — справа спереди, 2–3 — сзади), 0 — свободно.
+## Решает хост (Net._c_veh_req), рассылает всем (Net._v_seats).
+const SEATS := 4
+var seats := PackedInt32Array([0, 0, 0, 0])
+## Хост: водитель-клиент (peer id, 0 — нет): ввод из его пакетов состояния.
+var net_driver := 0
+var _n_in_ms := 0
+## Ручной тормоз (ввод водителя).
+var hand_in := false
 
 
 func setup(id: String, color_i: int, xf: Transform3D) -> void:
@@ -149,8 +168,8 @@ func _ready() -> void:
 		net_puppet = true
 		freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
 		freeze = true
-		_n_from = global_transform
-		_n_to = global_transform
+		_n_pos = global_position
+		_n_rot = global_transform.basis.get_rotation_quaternion()
 
 
 ## Отладка ИИ: одна строка состояния (для --vehtest).
@@ -160,7 +179,38 @@ func ai_debug() -> String:
 
 
 func is_free() -> bool:
-	return not dead and player == null and not ai and not net_puppet
+	if dead or ai or net_puppet:
+		return false
+	if Net.in_match:
+		return free_seat() >= 0  # сеть: свободно хоть одно место (водителя — первым)
+	return player == null
+
+
+## Сеть: свободное место (0 — водитель, первым), −1 — сесть нельзя (ИИ, уничтожена, всё занято).
+func free_seat() -> int:
+	if dead or ai or _n_ai:
+		return -1
+	if seats[0] == 0 and player == null:
+		return 0
+	for k in range(1, SEATS):
+		if seats[k] == 0:
+			return k
+	return -1
+
+
+func seat_of(peer: int) -> int:
+	for k in SEATS:
+		if seats[k] == peer:
+			return k
+	return -1
+
+
+## Место k в координатах машины (уровень глаз сидящего).
+func seat_local(k: int) -> Vector3:
+	var bb := model.body_aabb
+	var x := bb.size.x * (-0.2 if k % 2 == 0 else 0.2)
+	var z := bb.position.z * 0.25 if k < 2 else bb.end.z * 0.12
+	return Vector3(x, bb.end.y * 0.72, z)
 
 
 func display_name() -> String:
@@ -196,6 +246,8 @@ func _set_lod(d: float) -> void:
 
 func enter(p: Player) -> void:
 	player = p
+	if net_puppet:
+		return  # кукла клиента: физика у хоста, водитель только шлёт ввод
 	_park(false)
 	brake = 0.0
 
@@ -204,8 +256,34 @@ func leave() -> void:
 	player = null
 	steer_in = 0.0
 	throttle_in = 0.0
+	hand_in = false
+	if net_puppet:
+		return
 	engine_force = 0.0
 	brake = 30.0
+
+
+## Хост: за руль сел клиент (peer) / вышел (0). Без водителя машина тормозит (отвал водителя — тоже).
+func net_set_driver(peer: int) -> void:
+	if peer == net_driver:
+		return
+	net_driver = peer
+	if peer != 0:
+		_park(false)
+		brake = 0.0
+		_n_in_ms = Time.get_ticks_msec()
+	else:
+		leave()
+
+
+## Хост: ввод водителя-клиента из его пакета состояния (~20 Гц).
+func net_input(st: float, th: float, hb: bool) -> void:
+	steer_in = clampf(st, -1.0, 1.0)
+	throttle_in = clampf(th, -1.0, 1.0)
+	hand_in = hb
+	_n_in_ms = Time.get_ticks_msec()
+	if sleeping and absf(th) > 0.05:
+		sleeping = false
 
 
 ## Точка выхода: слева от водителя, иначе справа/сзади — где свободно.
@@ -267,6 +345,8 @@ func crash(dv: float, pos: Vector3) -> void:
 		player.shake(clampf(dv * 0.05, 0.1, 1.0))
 		if dv > DRIVER_DV:
 			player.take_damage(minf(60.0, (dv - DRIVER_DV) * 4.5), global_position + global_transform.basis.z * 3.0)
+	if dv > DRIVER_DV and Net.in_match:
+		Net.veh_crew_damage(self, minf(60.0, (dv - DRIVER_DV) * 4.5), global_position + global_transform.basis.z * 3.0)
 	if Game.test_mode():
 		print("VEH УДАР dv=", snappedf(dv, 0.1), " урон=", snappedf(dmg, 1.0), " hp=", snappedf(hp, 1.0))
 	hp -= dmg
@@ -319,32 +399,79 @@ func net_burn() -> void:
 	_burn()
 
 
-## Снапшот хоста (клиент): положение, скорость, флаги (бит 0 — едет с водителем, бит 1 — уничтожена).
-func net_apply(xf: Transform3D, spd: float, f: int) -> void:
+## Снапшот хоста (клиент): положение, поворот, скорости (линейная и угловая, мировые), флаги
+## (бит 0 — есть водитель, 1 — уничтожена, 2 — ИИ), корпус 0..1, метка времени хоста (мс).
+func net_apply(xf: Transform3D, vel: Vector3, ang: Vector3, f: int, hp_k: float, host_ms: int) -> void:
 	if not net_puppet:
 		return
-	if xf.origin.distance_squared_to(global_position) > 100.0:
-		global_transform = xf
-		_n_from = xf
+	if _n_host_ms >= 0:
+		var dt := (host_ms - _n_host_ms) / 1000.0
+		if dt <= 0.0:
+			return  # старый или повторный пакет
+		if dt < 0.5:
+			_n_int = lerpf(_n_int, clampf(dt, 0.03, 0.3), 0.2)
+	_n_host_ms = host_ms
+	var cur := global_transform
+	_n_pos = xf.origin
+	_n_rot = xf.basis.get_rotation_quaternion()
+	_n_vel = vel
+	_n_ang = ang
+	_n_rx = Time.get_ticks_msec()
+	var pred := _predict(_lead())
+	if not _n_got or cur.origin.distance_squared_to(pred.origin) > 100.0:
+		# первый снапшот или большой разрыв — сразу на место
+		_n_off_p = Vector3.ZERO
+		_n_off_r = Quaternion.IDENTITY
+		global_transform = pred
 		reset_physics_interpolation()
 	else:
-		_n_from = global_transform
-	_n_to = xf
-	_n_t = 0.0
-	var now := Time.get_ticks_msec()
-	if _n_ms > 0:
-		_n_dt = clampf((now - _n_ms) / 1000.0, 0.04, 0.3)
-	_n_ms = now
-	speed = spd
-	_n_drive = f & 1 != 0
-	_set_lod(LOD_DIST if _n_drive else PARK_LOD_DIST)
+		# ошибка между тем, что видно, и новым прогнозом — гасится плавно (без рывка)
+		_n_off_p = cur.origin - pred.origin
+		_n_off_r = (cur.basis.get_rotation_quaternion() * pred.basis.get_rotation_quaternion().inverse()).normalized()
+	_n_got = true
+	speed = vel.dot(-xf.basis.z)
+	hp = hp_max * hp_k
+	_n_driven = f & 1 != 0
+	_n_ai = f & 4 != 0
+	_n_drive = free_seat() < 0
+	_set_lod(LOD_DIST if _n_driven or vel.length_squared() > 0.1 else PARK_LOD_DIST)
+
+
+## Кукла: места изменились (Net._v_seats) — пересчитать, можно ли сесть.
+func net_seats_changed() -> void:
+	if net_puppet:
+		_n_drive = free_seat() < 0
+
+
+## Упреждение: своя машина (я в ней) — на полпинга вперёд (ввод доходит до хоста с задержкой).
+func _lead() -> float:
+	var gp: Player = Game.player
+	if gp != null and gp.vehicle == self:
+		return Net.rtt_half()
+	return 0.0
+
+
+## Прогноз положения через age с после снапшота (поворот — по угловой скорости).
+func _predict(age: float) -> Transform3D:
+	var r := _n_rot
+	var w := _n_ang.length()
+	if w > 0.0005:
+		r = (Quaternion(_n_ang / w, w * age) * _n_rot).normalized()
+	return Transform3D(Basis(r), _n_pos + _n_vel * age)
 
 
 func _puppet_step(delta: float) -> void:
-	if _n_t < 1.0:
-		_n_t = minf(1.0, _n_t + delta / _n_dt)
-		global_transform = _n_from.interpolate_with(_n_to, _n_t)
-	if _n_drive and not dead:
+	if _n_got:
+		# счисление не дольше ~3 интервалов пакетов (потери) — дальше стоим на последнем прогнозе
+		var age := minf((Time.get_ticks_msec() - _n_rx) / 1000.0, maxf(0.25, _n_int * 3.0)) + _lead()
+		var pred := _predict(age)
+		# ошибка гаснет за ~1.5 интервала пакетов: при редких пакетах — мягче, при частых — точнее
+		var tau := clampf(_n_int * 1.5, 0.05, 0.3)
+		var k := exp(-delta / tau)
+		_n_off_p *= k
+		_n_off_r = _n_off_r.slerp(Quaternion.IDENTITY, 1.0 - k)
+		global_transform = Transform3D(Basis(_n_off_r * pred.basis.get_rotation_quaternion()), pred.origin + _n_off_p)
+	if _n_driven and not dead:
 		Sfx.engine(get_instance_id(), global_position, clampf(absf(speed) / float(def.vmax), 0.0, 1.0), 0.5, -4.0)
 
 
@@ -373,9 +500,13 @@ func _phys_step(delta: float) -> void:
 		angular_velocity = Vector3.ZERO
 	if ai:
 		_ai(delta)
+	if net_driver != 0 and Time.get_ticks_msec() - _n_in_ms > 600:
+		# водитель-клиент молчит (потери, зависание) — бросить газ и тормозить
+		throttle_in = 0.0
+		hand_in = true
 	if freeze and not _kin:
 		return
-	if player != null or ai:
+	if player != null or ai or net_driver != 0:
 		_drive(delta)
 		Sfx.engine(get_instance_id(), global_position, clampf(absf(speed) / float(def.vmax), 0.0, 1.0), clampf(absf(throttle_in), 0.0, 1.0), -4.0)
 	_ram(delta)
@@ -407,6 +538,9 @@ func _drive(delta: float) -> void:
 			engine_force = -power * 0.6 * throttle_in
 	else:
 		brake = 1.5
+	if hand_in:
+		engine_force = 0.0
+		brake = maxf(brake, float(def.brake) * 0.8)
 	# в воздухе гасим крен/тангаж, чтобы не приземляться на бок; на земле — прижимная сила от скорости
 	var grounded := false
 	for w in wheels:
@@ -454,6 +588,8 @@ func _ram(_delta: float) -> void:
 			var killed: bool = (e as Enemy).take_blast(v * v * 2.2, global_position)
 			if killed and player != null:
 				player.on_hit_enemy({"zone": "body", "killed": true}, 0.0)
+			elif killed and net_driver != 0:
+				Net.hit_confirm(net_driver, {"zone": "body", "killed": true}, 0.0)
 			Sfx.play_at("hit_body", (e as Enemy).global_position + Vector3(0, 1, 0), 0.0, 0.8, 8.0, 80.0)
 	if not ai:
 		return
@@ -507,9 +643,14 @@ func explode(by_player := true) -> void:
 	if Net.is_host():
 		Net.vehicle_event(self, 1)
 	var c := global_transform * Vector3(0, model.body_aabb.end.y * 0.5, 0)
-	var p := player
-	if p != null:
-		p.exit_vehicle(true)
+	# свой игрок в машине (водитель или пассажир, у клиента — и в кукле) выбрасывается и попадает под взрыв
+	var gp: Player = Game.player
+	if gp != null and gp.vehicle == self:
+		gp.exit_vehicle(true)
+	elif player != null:
+		player.exit_vehicle(true)
+	if Net.in_match and Net.is_host():
+		Net.veh_clear(self)
 	Game.fx.explosion(c, 9.0, 260.0)
 	Game.fx.fire(c, 1.3)
 	var burnt := Mats.flat(Color(0.06, 0.055, 0.05), 0.95)
