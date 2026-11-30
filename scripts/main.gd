@@ -1432,7 +1432,18 @@ func _vehtest() -> void:
 	if tgt == null:
 		tgt = _veh_nearest_free(p.global_position)
 	if tgt != null:
-		p.global_position = _test_hop(tgt.global_position + Vector3(0, 0, 22))
+		# точка стрельбы в 22 м с прямой видимостью (раньше всегда с юга — цель часто стояла за стеной/забором
+		# деревни, и итог «взорвана» зависел от того, где машину застала проверка)
+		var space := get_viewport().world_3d.direct_space_state
+		var tp := tgt.global_position
+		for k in 12:
+			var a := TAU * k / 12.0 + PI * 0.5
+			p.global_position = _test_hop(tp + Vector3(cos(a), 0, sin(a)) * 22.0)
+			await _frames(2)
+			var rq := PhysicsRayQueryParameters3D.create(p.cam.global_position, tp + Vector3(0, 1.0, 0), Game.L_WORLD | Game.L_FENCE)
+			var hh := space.intersect_ray(rq)
+			if hh.is_empty() or hh.collider == tgt:
+				break
 		await _frames(10)
 		var crew0 := Game.enemies.size()
 		print("VEH цель: ", tgt.vid, " hp=", tgt.hp, "/", tgt.hp_max, " ai=", tgt.ai, " экипаж=", tgt.crew.size())
@@ -1443,7 +1454,9 @@ func _vehtest() -> void:
 		while not tgt.dead and Engine.get_physics_frames() - pf1 < 40 * int(Engine.physics_ticks_per_second):
 			p.hp = 100000.0
 			_aim(p, tgt.global_position + Vector3(0, 1.0, 0))
-			p.t_fire = (shots % 30) < 20
+			# очередями по времени игры (2 с огня / 1 с пауза), а не по кадрам: при медленном программном рендере
+			# кадров за 40 с мало, и «по кадрам» стрельба почти не шла
+			p.t_fire = fmod(float(Engine.get_physics_frames() - pf1) / Engine.physics_ticks_per_second, 3.0) < 2.0
 			shots += 1
 			await get_tree().process_frame
 			if tgt.ai_state == 1 and not seen_stop:
