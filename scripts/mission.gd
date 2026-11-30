@@ -84,12 +84,12 @@ func _process(delta: float) -> void:
 func _tick(delta: float) -> void:
 	if not Game.playing or finished:
 		return
+	_charges(delta)
 	var p: Player = Game.player
 	if p == null or p.dead:
 		return
 	Game.stats.time += delta
 	_interact(delta, p)
-	_charges(delta)
 	_pickups(p)
 	_hint_t -= delta
 	var w := p.weapons
@@ -97,6 +97,8 @@ func _tick(delta: float) -> void:
 		_hint_t = 14.0
 		Game.hud.show_message("Патроны кончились: подберите подсумок с убитого или идите к ящику (синяя метка на компасе)", 5.0)
 	var lz := _obj("lz")
+	if Net.in_match:
+		return  # сеть: эвакуацию (все живые у точки или таймер) решает хост — Net._host_rules
 	if not lz.get("locked", false) and p.global_position.distance_to(lz.pos) < 7.0:
 		lz.done = true
 		finished = true
@@ -116,7 +118,7 @@ func _interact(delta: float, p: Player) -> void:
 	_veh_target = null
 	var vd := 1.8
 	for v in Game.vehicles:
-		if not is_instance_valid(v) or not v.is_free():
+		if not is_instance_valid(v) or not (v.is_free() or (v.net_puppet and not v.dead and not v._n_drive)):
 			continue
 		var rel: Vector3 = v.global_transform.affine_inverse() * p.global_position
 		var bb: AABB = v.model.body_aabb
@@ -164,7 +166,9 @@ func _interact(delta: float, p: Player) -> void:
 func _done(id: String, p: Player) -> void:
 	var hud: Hud = Game.hud
 	if id == "veh":
-		if _veh_target and _veh_target.is_free():
+		if Net.is_client() and _veh_target:
+			Net.request_enter(_veh_target)  # сеть: посадку решает хост (этап 2; сейчас — отказ)
+		elif _veh_target and _veh_target.is_free():
 			p.enter_vehicle(_veh_target)
 		return
 	if id == "ammo":
@@ -172,6 +176,26 @@ func _done(id: String, p: Player) -> void:
 		Sfx.play("mag_in", -3.0)
 		hud.show_message("Боезапас пополнен")
 		return
+	if Net.is_client():
+		# сеть: цели решает хост; ответ придёт событием (net_event) — у всех одинаково
+		Net.request_act(id)
+		return
+	host_act(id)
+
+
+## Хост (и одиночка): действие с целью — своё или присланное клиентом (Net._c_act). Повтор игнорируется.
+func host_act(id: String) -> void:
+	var o := _obj(id)
+	if o.is_empty() or bool(o.done) or bool(o.get("armed", false)) or bool(o.get("locked", false)):
+		return
+	if Net.in_match:
+		Net.mission_event(1 if id == "intel" else 0, id)
+	_apply_act(id)
+
+
+## Применить действие с целью: разведданные — сразу, иначе — заряд на 8 с.
+func _apply_act(id: String) -> void:
+	var hud: Hud = Game.hud
 	var o := _obj(id)
 	if id == "intel":
 		o.done = true
@@ -193,12 +217,28 @@ func _charges(delta: float) -> void:
 		if c.beep <= 0.0 and c.t > 0.0:
 			c.beep = clampf(c.t * 0.14, 0.12, 1.0)
 			Sfx.play_at("beep", c.pos, 0.0, 1.0, 6.0, 60.0)
-		if c.t <= 0.0:
+		if c.t <= 0.0 and not Net.is_client():
 			_explode(String(c.id), c.pos)
 	charges = charges.filter(func(c): return c.t > 0.0)
 
 
+## Сеть, клиент: событие миссии от хоста. kind: 0 — заряд установлен, 1 — разведданные, 2 — подрыв.
+## Этап 2: эвакуация/итоги по сети уже идут через Net._host_rules/_end; сюда — новые виды событий.
+func net_event(kind: int, id: String) -> void:
+	var o := _obj(id)
+	if o.is_empty():
+		return
+	if kind == 2:
+		if not bool(o.done):
+			charges = charges.filter(func(c): return String(c.id) != id)
+			_explode(id, o.pos)
+	elif not bool(o.done) and not bool(o.get("armed", false)):
+		_apply_act(id)
+
+
 func _explode(id: String, pos: Vector3) -> void:
+	if Net.is_host():
+		Net.mission_event(2, id)
 	var fx: Fx = Game.fx
 	fx.explosion(pos, 15.0, 420.0)
 	Game.level.destroy_objective(id)

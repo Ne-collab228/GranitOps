@@ -185,7 +185,9 @@ func _tick(delta: float) -> void:
 		_light.visible = false
 
 
-func explosion(pos: Vector3, radius := 9.0, dmg := 170.0) -> void:
+## owner_peer — сеть: кто бросил гранату (0 — не граната/одиночка). У клиента взрыв только для вида
+## (боты и машины — у хоста), но свой игрок получает урон, если это не граната товарища.
+func explosion(pos: Vector3, radius := 9.0, dmg := 170.0, owner_peer := 0) -> void:
 	emit("fireball", pos + Vector3(0, 0.6, 0), Vector3.UP)
 	emit("blast_smoke", pos + Vector3(0, 0.8, 0), Vector3.UP)
 	emit("debris", pos + Vector3(0, 0.3, 0), Vector3.UP)
@@ -197,6 +199,10 @@ func explosion(pos: Vector3, radius := 9.0, dmg := 170.0) -> void:
 	Sfx.play_at("explosion_far" if dist > 160.0 else "explosion", pos, 6.0, randf_range(0.92, 1.05), 70.0, 2000.0, dist / 343.0)
 	Game.noise(pos, 260.0)
 	var space := get_world_3d().direct_space_state
+	var mate := owner_peer != 0 and owner_peer != Net.my_id()
+	if Net.is_client():
+		_blast_player(pl, pos, radius, dmg, dist, mate, space)
+		return
 	for e in Game.enemies:
 		if is_instance_valid(e) and e.alive():
 			var c: Vector3 = e.global_position + Vector3(0, 1.0, 0)
@@ -204,15 +210,23 @@ func explosion(pos: Vector3, radius := 9.0, dmg := 170.0) -> void:
 			if d < radius:
 				var q := PhysicsRayQueryParameters3D.create(pos + Vector3(0, 0.5, 0), c, Game.L_WORLD)
 				if space.intersect_ray(q).is_empty():
-					if e.take_blast(dmg * (1.0 - d / radius) + 20.0, pos) and pl:
-						pl.on_hit_enemy({"zone": "body", "killed": true}, 0.0)
+					if e.take_blast(dmg * (1.0 - d / radius) + 20.0, pos):
+						if mate:
+							Net.hit_confirm(owner_peer, {"zone": "body", "killed": true}, 0.0)
+						elif pl:
+							pl.on_hit_enemy({"zone": "body", "killed": true}, 0.0)
 	for v in Game.vehicles:
 		if is_instance_valid(v) and not v.dead:
 			var dv := v.global_position.distance_to(pos)
 			if dv < radius + 2.5:
 				v.take_blast(dmg * (1.0 - dv / (radius + 2.5)), pos)
+	_blast_player(pl, pos, radius, dmg, dist, mate, space)
+
+
+## Взрыв рядом со своим игроком: урон (кроме гранаты товарища) и тряска.
+func _blast_player(pl: Player, pos: Vector3, radius: float, dmg: float, dist: float, mate: bool, space: PhysicsDirectSpaceState3D) -> void:
 	if pl and not pl.dead and pl.vehicle == null:
-		if dist < radius:
+		if dist < radius and not mate:
 			var q2 := PhysicsRayQueryParameters3D.create(pos + Vector3(0, 0.5, 0), pl.aim_point(), Game.L_WORLD)
 			if space.intersect_ray(q2).is_empty():
 				pl.take_damage(dmg * (1.0 - dist / radius), pos)

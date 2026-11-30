@@ -1,7 +1,9 @@
 class_name NetAvatar
 extends Enemy
 ## Товарищ по сети: солдат (тот же скелет, что у противника) в своей форме, имя над головой.
-## Позиция/поворот/присед приходят пакетами ~20 Гц и сглаживаются. Без коллизий (огонь по своим выключен).
+## Позиция/поворот/присед приходят пакетами ~20 Гц и сглаживаются. Тело на слое игрока (L_PLAYER, маска 0):
+## в него попадают только пули ботов (у хоста — урон товарищу через Net.damage_peer), пули игроков (маска L_ENEMY)
+## проходят насквозь — огонь по своим выключен. Двигаться не мешает никому (маски игрока и ботов без L_PLAYER).
 ## Для ИИ ботов (на хосте) — цель как Player: aim_point(), dead, crouching, sprinting, fired_recently(), velocity, vehicle.
 
 const TINTS := [Color(0.55, 0.75, 1.0), Color(1.0, 0.85, 0.5), Color(0.7, 1.0, 0.65), Color(1.0, 0.65, 0.85)]
@@ -30,9 +32,8 @@ func _ready() -> void:
 	kind = 0
 	hold = true
 	super._ready()
-	collision_layer = 0
+	collision_layer = Game.L_PLAYER
 	collision_mask = 0
-	shape.disabled = true
 	state = St.COMBAT
 	var mat := Mats.soldier("soldier_a").duplicate() as StandardMaterial3D
 	mat.albedo_color = TINTS[tint_i % TINTS.size()]
@@ -84,6 +85,7 @@ func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bo
 		fired_t = minf(fired_t, 0.5)
 	vehicle = veh
 	visible = veh == null
+	shape.disabled = veh != null or dead_
 	velocity = vel
 	if dead_ != dead:
 		dead = dead_
@@ -94,6 +96,8 @@ func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bo
 			fall_roll = randf_range(-0.3, 0.3)
 			set_process(true)
 		else:
+			# этап 2: возрождение — вернуть слой (Enemy._die его снимает)
+			collision_layer = Game.L_PLAYER
 			state = St.COMBAT
 			pivot.rotation = Vector3(0, yaw, 0)
 			pivot.position = Vector3.ZERO

@@ -411,9 +411,9 @@ func _think_combat(dt: float) -> void:
 		var hidden := _at_cover() and not peeking
 		if not hold and not hidden and lost_time > 2.5 and path.is_empty():
 			_release_cover()
-			# в атаку идут не больше двух одновременно; остальные ждут в укрытии и прикрывают
+			# в атаку идут не больше двух одновременно на каждого игрока; остальные ждут в укрытии и прикрывают
 			var pushing: bool = Game.pushers.has(self)
-			var free_slot: bool = pushing or Game.pushers.size() < 2
+			var free_slot: bool = pushing or Game.pushers_on(tgt) < 2
 			if advance_count < 3 and free_slot and global_position.distance_to(last_known) > 4.0:
 				if _go(last_known + Vector3(randf_range(-3, 3), 0, randf_range(-3, 3)), 4.2):
 					advance_count += 1
@@ -1023,6 +1023,8 @@ func net_apply(pos: Vector3, yaw_: float, pitch: float, f: int) -> void:
 
 
 func _puppet_step(delta: float) -> void:
+	if Game.player:
+		_far = state != St.COMBAT and global_position.distance_squared_to(Game.player.global_position) > 22500.0
 	if _n_t < 1.0:
 		_n_t = minf(1.0, _n_t + delta / 0.11)
 		var np := _n_from.lerp(_n_to, _n_t)

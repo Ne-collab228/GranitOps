@@ -1,10 +1,26 @@
 extends Node
 ## Сеть: кооператив по LAN (точка доступа телефона), до 4 игроков. Автозагрузка "Net".
-## Хост-авторитетная схема: хост — обычная игра + сервер (ИИ ботов, машины, миссия, попадания по ботам).
-## Клиент шлёт своё состояние (позиция/поворот/присед/оружие/здоровье — своё здоровье считает сам) и события
-## (выстрел, граната, действие с целью, посадка в машину); рисует то, что прислал хост.
+## Хост-авторитетная схема: хост — обычная игра + сервер (ИИ ботов, машины, миссия, попадания по ботам,
+## урон по товарищам от ботов). Клиент шлёт своё состояние (позиция/поворот/присед/оружие/здоровье) и события
+## (выстрел, граната, действие с целью); боты и машины у клиента — куклы из снапшотов хоста.
 ## Горячий путь — PackedByteArray с квантованием (без словарей со строками), снапшоты unreliable_ordered,
 ## события reliable. Одиночная игра: online = false — все хуки в коде выходят на первой проверке.
+##
+## Пакеты и частоты:
+##  _c_state   клиент→хост, 20 Гц, 23 байта: pos f32x3, yaw u16, pitch s8, флаги u8 (присед/мёртв/бег/стрелял),
+##             слот u8, hp u8, машина u8 (255 — пешком), руль s8, газ s8, скорость x/z s8 (×10)
+##  _s_players хост→клиент, 20 Гц: n u8 + n × (peer u32 + 23 байта) — все, кроме получателя
+##  _s_bots    хост→клиент, 10 Гц, только боты в BOT_RANGE от товарища и только изменившиеся (раз в 1 с — все):
+##             n u16 + n × 11 байт: номер u16, x/z s16 (1/16 м), y s16 (1/32 м), yaw u8, pitch s8, флаги u8
+##  _s_veh     хост→клиент, 20 Гц для едущих, раз в 2 с для стоящих: n u8 + n × 24 байта
+##             (номер, pos f32x3, кватернион s16x4, скорость s16, флаги)
+##  reliable:  выстрелы игроков (_c_shot/_shot_fx), гранаты, смерть/появление ботов, урон товарищу (_damage),
+##             попадание товарища (_hit), события миссии (_m_act) и машин (_v_event), сообщения.
+##  unreliable: выстрел бота (_e_shot) — вспышка/звук/трассер у клиента (пуля для вида, урон шлёт хост).
+##
+## Командная строка (проверки, tools/nettest.sh): -- --nethost [--netwait=N] [--map=M] — создать игру, дождаться
+## N игроков (по умолчанию 2) и начать матч; -- --netjoin=IP — подключиться (повторяет попытки до 40 с);
+## --netname=ИМЯ; --netquit=СЕК — выйти через СЕК секунд боя (перед выходом печатает итог NET: ...).
 
 signal peers_changed
 signal joined
@@ -12,7 +28,7 @@ signal join_failed(reason: String)
 signal disconnected(reason: String)
 signal match_started(map_id: int)
 ## Внутреннее: клиент получил мир от хоста (main.gd ждёт его после загрузки карты).
-signal world_ready(world: Dictionary)
+signal world_ready(world_info: Dictionary)
 
 const PORT := 24680
 const MAX_PLAYERS := 4
@@ -44,6 +60,10 @@ var loadouts := {}
 ## Счётчики трафика (байт полезной нагрузки, своё измерение) и ENet (с заголовками) — для --nettest.
 var bytes_out := 0
 var bytes_in := 0
+## Мир матча от хоста: {seed, spawn, yaw} (пусто — ещё не пришёл).
+var world := {}
+## Сколько записей ботов ушло/пришло в снапшотах (для статистики NET:).
+var bot_recs := 0
 
 var _peer: ENetMultiplayerPeer
 var _joining := false
@@ -61,6 +81,13 @@ var _ended := false
 var _enet_t := 0.0
 var enet_rate_out := 0.0
 var enet_rate_in := 0.0
+var _bot_tick := 0
+var _stat_t := 0.0
+var _stat_out := 0
+var _stat_in := 0
+var _stat_bots := 0
+var _quit_after := 0.0
+var _match_t := 0.0
 
 
 func _ready() -> void:
@@ -70,12 +97,13 @@ func _ready() -> void:
 	multiplayer.connected_to_server.connect(_on_connected)
 	multiplayer.connection_failed.connect(_on_connection_failed)
 	multiplayer.server_disconnected.connect(_on_server_lost)
-	var nm := String(Settings.data.get("player_name", ""))
+	var nm := String(Settings.data.get("pname", ""))
 	if nm != "":
 		my_name = nm
 	else:
 		my_name = "Боец %d" % (randi() % 90 + 10)
 	_state_buf.resize(ST_SIZE)
+	_auto.call_deferred()
 
 
 func is_host() -> bool:
@@ -169,16 +197,19 @@ func _fail(reason: String) -> void:
 
 
 func _on_server_lost() -> void:
-	var in_game := in_match or match_pending
 	last_message = "Связь с хостом потеряна"
+	print("NET: связь с хостом потеряна")
+	var in_game := Game.playing or match_pending
 	leave()
+	# лобби (LobbyUI._on_disconnected) покажет сообщение; из боя/загрузки — сразу в меню
 	disconnected.emit(last_message)
-	if in_game and Game.main:
-		Game.main.restart(false)
+	if in_game:
+		_main_restart(false)
 
 
-func _on_peer_connected(_id: int) -> void:
-	pass
+func _on_peer_connected(id: int) -> void:
+	if multiplayer.is_server():
+		print("NET: подключился peer %d" % id)
 
 
 func _on_peer_disconnected(id: int) -> void:
@@ -189,13 +220,9 @@ func _on_peer_disconnected(id: int) -> void:
 	loadouts.erase(id)
 	_loaded.erase(id)
 	_sent_sig.erase(id)
+	print("NET: отключился %s (peer %d)" % [nm, id])
 	if avatars.has(id):
-		var av: NetAvatar = avatars[id]
-		if is_instance_valid(av):
-			_drop_vehicle_of(id)
-			Game.targets.erase(av)
-			av.queue_free()
-		avatars.erase(id)
+		_drop_avatar(id)
 		_msg_all(nm + " отключился")
 	_plist.rpc(players)
 	peers_changed.emit()
@@ -241,7 +268,20 @@ func _reject(reason: String) -> void:
 @rpc("authority", "call_remote", "reliable")
 func _plist(plist: Dictionary) -> void:
 	players = plist
+	# отвалившийся товарищ исчезает и у клиентов
+	for id in avatars.keys():
+		if not players.has(id):
+			_drop_avatar(int(id))
 	peers_changed.emit()
+
+
+func _drop_avatar(id: int) -> void:
+	var av: NetAvatar = avatars.get(id)
+	if av != null and is_instance_valid(av):
+		Game.targets.erase(av)
+		av.queue_free()
+	avatars.erase(id)
+	loadouts.erase(id)
 
 
 # ================================================================== матч
@@ -263,11 +303,19 @@ func _match(map_id: int) -> void:
 	_sent_sig.clear()
 	loadouts.clear()
 	avatars.clear()
+	world = {}
+	print("NET: матч назначен, карта %d, игроков %d" % [map_id, players.size()])
 	Settings.data.map = map_id
 	Engine.set_meta("map_arg_done", true)
 	match_started.emit(map_id)
-	if Game.main:
-		Game.main.restart(true)
+	_main_restart(true)
+
+
+## Перезагрузить сцену через Main, если он живой и в дереве (иначе перезагрузка уже идёт).
+func _main_restart(autostart: bool) -> void:
+	var m: Node = Game.main
+	if m != null and is_instance_valid(m) and m.is_inside_tree():
+		m.restart(autostart)
 
 
 ## Вернуться всем в лобби (хост вышел в меню из боя/итогов).
@@ -283,8 +331,7 @@ func _lobby() -> void:
 	match_pending = false
 	in_match = false
 	last_message = "Хост вернулся в меню"
-	if Game.main:
-		Game.main.restart(false)
+	_main_restart(false)
 
 
 ## Клиент: карта загружена — ждём мир от хоста.
@@ -318,29 +365,25 @@ func index_of(id: int) -> int:
 	return maxi(0, ids.find(id))
 
 
-## Хост: миссия запущена (игрок, боты, машины созданы) — разослать мир клиентам.
-func host_go(spawn: Vector3, yaw: float) -> void:
-	var en: Array = []
-	for e in Game.enemies:
-		en.append([e.kind, e.global_position, e.yaw])
-	var vs: Array = []
-	for v in Game.vehicles:
-		vs.append([v.vid, v.color_i, v.global_transform])
-	var w := {"spawn": spawn, "yaw": yaw, "enemies": en, "vehicles": vs}
+## Хост: мир матча (сид расстановки ботов/машин, точка появления отряда) — всем загрузившимся клиентам.
+## Вызывает main._net_start до start_mission; клиент строит тот же мир из сида (номера ботов и машин совпадают).
+func send_world(w: Dictionary) -> void:
+	world = w
 	for id in players:
 		if id != 1 and _loaded.has(id):
 			_go.rpc_id(id, w)
-	_begin()
 
 
 @rpc("authority", "call_remote", "reliable")
 func _go(w: Dictionary) -> void:
+	world = w
 	world_ready.emit(w)
 
 
-## Обе стороны: игрок создан — аватары товарищей, своё оружие.
-func _begin() -> void:
+## Обе стороны (main._net_start после start_mission): игрок создан — аватары товарищей, своё оружие.
+func begin() -> void:
 	in_match = true
+	_match_t = 0.0
 	_ended = false
 	_evac_t = -1.0
 	Game.targets = [Game.player]
@@ -355,11 +398,11 @@ func _begin() -> void:
 		_loadouts.rpc(loadouts)
 	else:
 		_c_loadout.rpc_id(1, lo)
+	print("NET: бой начался (%s), ботов %d, машин %d, товарищей %d" % [role(), Game.enemies.size(), Game.vehicles.size(), avatars.size()])
 
 
-## Клиент: мир получен, игрок создан.
-func client_begin() -> void:
-	_begin()
+func role() -> String:
+	return "хост" if is_host() else "клиент"
 
 
 func _make_avatar(id: int) -> NetAvatar:
@@ -373,8 +416,7 @@ func _make_avatar(id: int) -> NetAvatar:
 	av.setup({"kind": 0, "pos": p.global_position + Vector3(2.0 * av.tint_i, 0, 0), "yaw": p.yaw, "route": PackedVector3Array(), "hold": true})
 	Game.main.world.add_child(av)
 	avatars[id] = av
-	if is_host():
-		Game.targets.append(av)
+	Game.targets.append(av)  # у клиента ИИ нет, но список общий (дистанции, Game.nearest_target)
 	return av
 
 
@@ -406,7 +448,14 @@ func _process(delta: float) -> void:
 		enet_rate_out = _peer.host.pop_statistic(ENetConnection.HOST_TOTAL_SENT_DATA) / _enet_t
 		enet_rate_in = _peer.host.pop_statistic(ENetConnection.HOST_TOTAL_RECEIVED_DATA) / _enet_t
 		_enet_t = 0.0
+	_stats(delta)
 	if not in_match or not Game.playing or Game.player == null:
+		return
+	_match_t += delta
+	if _quit_after > 0.0 and _match_t >= _quit_after:
+		_quit_after = 0.0
+		print("NET: выход по --netquit (%s), игроков %d, ботов %d" % [role(), players.size(), Game.enemies.size()])
+		get_tree().quit()
 		return
 	var t0 := Time.get_ticks_usec()
 	_send_acc += delta
@@ -482,9 +531,7 @@ func _read_state(id: int, b: PackedByteArray, off: int) -> void:
 	av.throttle = b.decode_s8(off + 20) / 127.0
 	var vel := Vector3(b.decode_s8(off + 21) / 10.0, 0.0, b.decode_s8(off + 22) / 10.0)
 	av.net_state(pos, yaw, pitch, f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0, veh, vel)
-	if is_host() and veh != null and veh.net_driver == id:
-		veh.steer_in = av.steer
-		veh.throttle_in = av.throttle
+	# этап 2: водитель-клиент — у хоста veh.steer_in/throttle_in из av.steer/av.throttle
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered", 1)
@@ -582,6 +629,7 @@ func _send_bots() -> void:
 		var b := PackedByteArray()
 		b.resize(2 + 64 * BOT_SIZE)
 		var n := 0
+		_bot_tick += 1
 		var r2 := BOT_RANGE * BOT_RANGE
 		for i in ne:
 			var e: Enemy = Game.enemies[i]
@@ -602,7 +650,7 @@ func _send_bots() -> void:
 			if e.sees and e.react_t <= 0.4:
 				f |= 8
 			var s := hash([x, y, z, yw, pt, f])
-			if int(sig.get(i, -1)) == s and (_tick + i) % 20 != 0:
+			if int(sig.get(i, -1)) == s and (_bot_tick + i) % 10 != 0:
 				continue
 			sig[i] = s
 			var off := 2 + n * BOT_SIZE
@@ -620,6 +668,7 @@ func _send_bots() -> void:
 			continue
 		b.resize(2 + n * BOT_SIZE)
 		b.encode_u16(0, n)
+		bot_recs += n
 		bytes_out += b.size()
 		_s_bots.rpc_id(id, b)
 
@@ -630,6 +679,7 @@ func _s_bots(b: PackedByteArray) -> void:
 	if not in_match or b.size() < 2:
 		return
 	var n := b.decode_u16(0)
+	bot_recs += n
 	for k in n:
 		var off := 2 + k * BOT_SIZE
 		if off + BOT_SIZE > b.size():
@@ -668,7 +718,7 @@ func _send_vehicles() -> void:
 		b.encode_s16(off + 19, roundi(q.w * 32767.0))
 		b.encode_s16(off + 21, clampi(roundi(v.speed * 50.0), -32767, 32767))
 		var f := 0
-		if v.ai or v.player != null or v.net_driver != 0:
+		if v.ai or v.player != null:
 			f |= 1
 		if v.dead:
 			f |= 2
@@ -797,7 +847,8 @@ func _e_shot(i: int, origin: Vector3, dir: Vector3, dmg: float, tracer: bool) ->
 		return
 	var e: Enemy = Game.enemies[i]
 	var muzzle := e.muzzle_pos()
-	Game.ballistics.fire(origin, dir, 820.0 if e.kind == 2 else 715.0, dmg, e, false, tracer, muzzle, 0.3)
+	# пуля для вида (трассер, свист, попадания); урон своему игроку пришлёт хост (_damage)
+	Game.ballistics.fire(origin, dir, 820.0 if e.kind == 2 else 715.0, dmg, e, false, tracer, muzzle, 0.3, true)
 	Game.fx.flash(muzzle + dir * 0.12)
 	Sfx.gunshot("shot_enemy", muzzle, Game.player.global_position, 2.0 if e.kind == 2 else 0.0)
 	e.recoil_s = 1.0
@@ -816,11 +867,13 @@ func enemy_died(e: Enemy, dir: Vector3) -> void:
 func _e_die(i: int, dir: Vector3) -> void:
 	if in_match and i < Game.enemies.size():
 		Game.enemies[i].net_die(dir)
+		print("NET: бот #%d убит (сообщение хоста)" % i)
 
 
+## Хост: новый бот посреди боя (высадка экипажа) — клиенты добавляют куклу в конец Game.enemies.
 func enemy_spawned(e: Enemy) -> void:
 	if in_match:
-		_e_spawn.rpc(e.kind, e.global_position, e.yaw)
+		_e_spawn.rpc(e.kind, e.position, e.yaw)
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -858,7 +911,7 @@ func _grenade(pos: Vector3, vel: Vector3, owner_id: int) -> void:
 
 
 func _spawn_grenade(pos: Vector3, vel: Vector3, owner_id: int) -> void:
-	if Game.fx == null:
+	if Game.fx == null or owner_id == my_id():
 		return
 	var g := Grenade.new()
 	g.owner_peer = owner_id
@@ -985,10 +1038,13 @@ func alive_mate_pos() -> Vector3:
 
 
 # ================================================================== урон игроку от хоста (удар машины)
+## Хост: урон товарищу (пуля бота попала в его аватар, удар машины). Свой игрок — сразу.
 func damage_peer(id: int, dmg: float, from: Vector3) -> void:
-	if id == 1:
-		Game.player.take_damage(dmg, from)
-	elif in_match:
+	if id == my_id():
+		if Game.player:
+			Game.player.take_damage(dmg, from)
+	elif in_match and is_host():
+		bytes_out += 16
 		_damage.rpc_id(id, dmg, from)
 
 
@@ -999,48 +1055,15 @@ func _damage(dmg: float, from: Vector3) -> void:
 
 
 # ================================================================== машины
-func request_enter(v: Vehicle) -> void:
-	_c_enter.rpc_id(1, v.net_id)
+## Клиент хочет сесть в машину. Этап 1 — заглушка: отказ с сообщением (машины по сети — этап 2).
+func request_enter(_v: Vehicle) -> void:
+	if Game.hud:
+		Game.hud.show_message("Машины в игре по сети — в следующей версии", 2.5)
 
 
-@rpc("any_peer", "call_remote", "reliable")
-func _c_enter(vi: int) -> void:
-	var id := multiplayer.get_remote_sender_id()
-	var ok := false
-	if in_match and vi < Game.vehicles.size():
-		var v: Vehicle = Game.vehicles[vi]
-		if v.is_free():
-			v.net_enter(id)
-			ok = true
-	_enter_ok.rpc_id(id, vi, ok)
-
-
-@rpc("authority", "call_remote", "reliable")
-func _enter_ok(vi: int, ok: bool) -> void:
-	if not in_match or vi >= Game.vehicles.size() or Game.player == null:
-		return
-	var v: Vehicle = Game.vehicles[vi]
-	if ok:
-		v.net_busy = false
-		Game.player.enter_vehicle(v)
-	elif Game.hud:
-		Game.hud.show_message("Машина занята", 2.0)
-
-
-func local_exit(_v: Vehicle) -> void:
-	if is_client() and in_match:
-		_c_exit.rpc_id(1)
-
-
-@rpc("any_peer", "call_remote", "reliable")
-func _c_exit() -> void:
-	_drop_vehicle_of(multiplayer.get_remote_sender_id())
-
-
-func _drop_vehicle_of(id: int) -> void:
-	for v in Game.vehicles:
-		if is_instance_valid(v) and v.net_driver == id:
-			v.net_leave()
+## Этап 1: машины у клиента — куклы (положение из _s_veh, загорание/взрыв — _v_event), сесть в них клиент не может
+## (Vehicle.is_free() = false у куклы). Хост ездит как обычно. Этап 2: request_enter(v) → хост проверяет is_free и
+## отвечает; водитель-клиент шлёт руль/газ в _c_state (байты 19–20 уже есть), физика у хоста (av.steer/throttle).
 
 
 ## Хост: машина загорелась (ev 0) / взорвалась (ev 1).
@@ -1058,3 +1081,82 @@ func _v_event(vi: int, ev: int) -> void:
 		v.explode(false)
 	else:
 		v.net_burn()
+
+
+# ================================================================== статистика и автозапуск (проверки)
+## Раз в 5 с: строка NET: в консоль (трафик полезной нагрузки и ENet с заголовками, боты в снапшотах).
+func _stats(delta: float) -> void:
+	_stat_t += delta
+	if _stat_t < 5.0:
+		return
+	_print_stats(_stat_t)
+	_stat_t = 0.0
+
+
+func _print_stats(dt: float) -> void:
+	var dout := bytes_out - _stat_out
+	var din := bytes_in - _stat_in
+	var db := bot_recs - _stat_bots
+	_stat_out = bytes_out
+	_stat_in = bytes_in
+	_stat_bots = bot_recs
+	var puppets := 0
+	if is_client():
+		for e in Game.enemies:
+			if is_instance_valid(e) and e.puppet and e.alive():
+				puppets += 1
+	print("NET: %s игроков %d, товарищей %d, ботов %d (кукол живых %d), записей ботов %.0f/с, выход %.0f Б/с, вход %.0f Б/с (ENet %.0f/%.0f Б/с)" % [
+		role(), players.size(), avatars.size(), Game.enemies.size(), puppets, db / dt, dout / dt, din / dt, enet_rate_out, enet_rate_in])
+
+
+func _arg_val(prefix: String) -> String:
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with(prefix):
+			return a.substr(prefix.length())
+	return ""
+
+
+## Автозапуск по аргументам: --nethost / --netjoin=IP (см. шапку файла).
+func _auto() -> void:
+	var args := OS.get_cmdline_user_args()
+	var as_host := "--nethost" in args
+	var ip := _arg_val("--netjoin=")
+	if (not as_host and ip == "") or Game.arg_prefix("--nettest"):
+		return  # --nettest (scripts/net_test.gd) сам вызывает host/join/start_match
+	var nm := _arg_val("--netname=")
+	if nm != "":
+		my_name = nm
+	var q := _arg_val("--netquit=")
+	if q != "":
+		_quit_after = maxf(1.0, float(q))
+	# ждать главное меню (карта построена), иначе перезагрузка сцены оборвёт загрузку
+	while Game.main == null or not is_instance_valid(Game.main) or Game.main.menu == null or Game.main.menu.current != "main":
+		await get_tree().process_frame
+	if as_host:
+		var err := host()
+		print("NET: хост на порту %d: %s" % [PORT, error_string(err)])
+		if err != OK:
+			return
+		var want := 2
+		if _arg_val("--netwait=") != "":
+			want = clampi(int(_arg_val("--netwait=")), 1, MAX_PLAYERS)
+		var t := 0.0
+		while players.size() < want and t < 120.0:
+			await get_tree().create_timer(0.25).timeout
+			t += 0.25
+		print("NET: игроков %d из %d — старт матча, карта %d" % [players.size(), want, int(Settings.data.map)])
+		start_match(int(Settings.data.map))
+	else:
+		var t := 0.0
+		while t < 40.0:
+			var err := join(ip)
+			if err != OK:
+				print("NET: join %s: %s" % [ip, error_string(err)])
+			while _joining:
+				await get_tree().process_frame
+			if online:
+				print("NET: подключено к %s, мой id %d, игроков %d" % [ip, my_id(), players.size()])
+				return
+			await get_tree().create_timer(1.0).timeout
+			t += 1.0 + _join_t
+		print("NET: не удалось подключиться к %s" % ip)

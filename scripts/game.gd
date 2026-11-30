@@ -82,8 +82,19 @@ func nearest_target(pos: Vector3) -> Node3D:
 	return best
 
 
-## Сколько противников сейчас идут в атаку на игрока (не больше двух одновременно).
+## Кто из противников сейчас идёт в атаку (не больше двух одновременно на каждого игрока).
 var pushers := {}
+
+
+## Сколько атакующих сейчас у этой цели (одиночка — у единственного игрока, т.е. всего).
+func pushers_on(t) -> int:
+	if targets.size() <= 1:
+		return pushers.size()
+	var n := 0
+	for e in pushers:
+		if is_instance_valid(e) and (e as Enemy).tgt == t:
+			n += 1
+	return n
 
 
 func difficulty() -> int:

@@ -13,6 +13,8 @@ class Bullet:
 	var drag := 0.25
 	var pen := 1
 	var whizzed := false
+	## Сеть: копия чужой пули только для вида (трассер, попадания) — урона не наносит.
+	var visual := false
 	var tracer: MeshInstance3D
 	var tracer_off := Vector3.ZERO
 	var travelled := 0.0
@@ -44,8 +46,9 @@ func _ready() -> void:
 
 
 func fire(origin: Vector3, dir: Vector3, speed: float, dmg: float, shooter: Node, from_player: bool,
-		tracer := false, visual_origin := Vector3.INF, drag := 0.25) -> void:
+		tracer := false, visual_origin := Vector3.INF, drag := 0.25, visual := false) -> void:
 	var b := Bullet.new()
+	b.visual = visual
 	b.pos = origin
 	b.origin = origin
 	b.vel = dir * speed
@@ -122,15 +125,28 @@ func _step(b: Bullet, dt: float) -> bool:
 			break
 		var col: Object = hit.collider
 		var hp: Vector3 = hit.position
+		if col is NetAvatar:
+			# товарищ по сети (слой игрока — в него попадают только пули ботов): урон считает хост и шлёт ему
+			if not b.visual:
+				Net.damage_peer((col as NetAvatar).peer, b.dmg, b.origin)
+			Game.fx.impact(hp, -dir, "body", dir)
+			return true
 		if col is Enemy:
+			if b.visual:
+				Game.fx.impact(hp, -dir, "body", dir)
+				return true
 			var res: Dictionary = (col as Enemy).take_hit(b.dmg, hp, dir, b.origin)
-			if b.from_player and Game.player and not res.is_empty():
-				Game.player.on_hit_enemy(res, b.origin.distance_to(hp))
+			if b.from_player and not res.is_empty():
+				if b.shooter is NetAvatar:
+					Net.hit_confirm((b.shooter as NetAvatar).peer, res, b.origin.distance_to(hp))
+				elif Game.player:
+					Game.player.on_hit_enemy(res, b.origin.distance_to(hp))
 			return true
 		if col == Game.player:
-			Game.player.take_damage(b.dmg, b.origin)
+			if not b.visual:
+				Game.player.take_damage(b.dmg, b.origin)
 			return true
-		if col is Vehicle:
+		if col is Vehicle and not b.visual:
 			(col as Vehicle).take_hit(b.dmg, hp, b.from_player)
 		var surf: String = col.get_meta("surf", "concrete")
 		Game.fx.impact(hp, hit.normal, surf, dir)

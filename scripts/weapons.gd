@@ -166,6 +166,10 @@ func throw_grenade() -> void:
 	g.position = cam.global_position + fwd * 0.5 + cam.global_transform.basis.x * 0.2 - Vector3(0, 0.15, 0)
 	g.linear_velocity = fwd * 17.0 + Vector3(0, 3.5, 0) + player.velocity * 0.6
 	g.angular_velocity = Vector3(randf_range(-6, 6), randf_range(-6, 6), randf_range(-6, 6))
+	if Net.in_match:
+		# сеть: у всех своя копия гранаты, урон ботам — только от копии хоста
+		g.owner_peer = Net.my_id()
+		Net.local_grenade(g.position, g.linear_velocity)
 	Game.fx.get_parent().add_child(g)
 	switch_t = 0.4
 	switch_to = -1
@@ -204,12 +208,20 @@ func _fire() -> void:
 	var tr: int = int(d.tracer)
 	var muzzle := muzzle_world()
 	var pellets: int = int(d.pellets)
+	# сеть: у клиента свои пули только для вида — попадания по ботам считает хост по присланным направлениям
+	var net := Net.in_match
+	var visual := net and Net.is_client()
+	var dirs := PackedVector3Array()
 	for k in pellets:
 		var ang := randf() * TAU
 		var rad := sqrt(randf()) * spread
 		var dir := (-b.z + b.x * cos(ang) * rad + b.y * (sin(ang) * rad + zero)).normalized()
 		Game.ballistics.fire(cam.global_position, dir, float(d.speed) * (randf_range(0.93, 1.0) if pellets > 1 else 1.0), float(d.dmg), player, true,
-			tr > 0 and shot_i % tr == 0 and k == 0, muzzle, float(d.drag))
+			tr > 0 and shot_i % tr == 0 and k == 0, muzzle, float(d.drag), visual)
+		if net:
+			dirs.append(dir)
+	if net:
+		Net.local_shot(cam.global_position, dirs)
 	var r: Vector2 = d.recoil
 	var mult := (0.8 + minf(heat, 6.0) * 0.07) * lerpf(1.0, 0.75, ads) * (0.85 if player.crouching else 1.0)
 	player.add_recoil(r.x * mult, (randf_range(-r.y, r.y) + sin(heat * 1.3) * r.y * 0.5) * mult)
