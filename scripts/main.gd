@@ -32,6 +32,9 @@ func _ready() -> void:
 	Game.mission = null
 	Game.pickups.clear()
 	var args := OS.get_cmdline_user_args()
+	# сетевой автотест: узел в корне дерева переживает перезагрузку сцены при старте матча
+	if Game.arg_prefix("--nettest") and get_tree().root.get_node_or_null("NetTest") == null:
+		get_tree().root.add_child.call_deferred(NetTest.new())
 	var map_id := int(Settings.data.map)
 	# --map=N действует только при первом запуске: выбор в меню (перезагрузка сцены) его перекрывает
 	for a in args:
@@ -97,7 +100,7 @@ func _ready() -> void:
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 		Settings.data.fps_cap = 0
 		Engine.max_fps = 0
-	if Game.autostart or "--play" in args or "--test" in args or "--touchtest" in args or Game.test_mode() or "--leaktest" in args or "--vehtest" in args or "--roadcheck" in args:
+	if Game.autostart or "--play" in args or "--test" in args or "--touchtest" in args or (Game.test_mode() and not Game.arg_prefix("--nettest")) or "--leaktest" in args or "--vehtest" in args or "--roadcheck" in args:
 		Game.autostart = false
 		start_mission()
 		if "--test" in args:
@@ -118,8 +121,11 @@ func _ready() -> void:
 		elif "--roadcheck" in args:
 			await _roadcheck()
 	else:
-		await freeze_3d(true)
+		if not Game.arg_prefix("--nettest"):  # в headless frame_post_draw не приходит — снимок кадра зависает
+			await freeze_3d(true)
 		menu.show_panel("main")
+		if Game.arg_prefix("--nettest"):
+			Engine.set_meta("nettest_menu", true)  # NetTest ждёт готового меню, иначе перезагрузка сцены оборвёт загрузку
 		if "--layouttest" in args:
 			# редактор кнопок: открыть, перетащить «Огонь», уменьшить, проверить сохранение и вид в бою
 			await _frames(40)
