@@ -1122,6 +1122,8 @@ func end_match(success: bool) -> void:
 	if is_host():
 		_s_req_stats.rpc()  # свежие цифры клиентов до итогов
 		await get_tree().create_timer(0.4).timeout
+		if not in_match or not is_host() or not _ended:
+			return  # за 0,4 с матч закрыли или начался новый
 		team = _team_report()
 		_end.rpc(success, team)
 	_finish(success, team)
