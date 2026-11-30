@@ -594,7 +594,7 @@ var mate_feed: Array = []  # [текст, осталось секунд, цве�
 var _mate_pts := PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
 var _mate_rows: Array = []
 var _mate_lbl := {}  # peer -> [метры, строка «имя  Nм»]
-var _mate_box_key := ""
+var _mate_box_key: int = 0
 var _mate_box_x := 0.0
 
 
@@ -610,7 +610,8 @@ func _mate_label(av: NetAvatar, dist: float) -> String:
 
 ## X левого края списка отряда: сдвигается влево, если прямоугольник задевает сенсорные кнопки (в т.ч. с пользовательской раскладкой).
 func _mate_list_x(sz: Vector2, n: int) -> float:
-	var key := "%d_%d_%d" % [n, int(sz.x), int(sz.y)]
+	# без строк каждый кадр; раскладка кнопок может смениться в редакторе без смены размера окна
+	var key: int = hash([n, int(sz.x), int(sz.y), Settings.touch_ui]) ^ hash(Settings.data.get("btn_layout", {}))
 	if key == _mate_box_key:
 		return _mate_box_x
 	_mate_box_key = key
