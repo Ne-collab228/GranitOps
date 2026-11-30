@@ -100,7 +100,7 @@ void light() {
 	float d = clamp((nl + wrap) / (1.0 + wrap), 0.0, 1.0);
 	DIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * d * (1.0 / PI);
 	// дешёвый блик Блинна (металл, мокрая краска); у шероховатых поверхностей почти ноль
-	vec3 hv = normalize(LIGHT + VIEW);
+	vec3 hv = normalize(LIGHT + VIEW + vec3(1e-4));
 	float sh = mix(6.0, 90.0, 1.0 - ROUGHNESS);
 	float sp = pow(clamp(dot(NORMAL, hv), 0.0, 1.0), sh) * (1.0 - ROUGHNESS) * clamp(nl, 0.0, 1.0);
 	SPECULAR_LIGHT += LIGHT_COLOR * ATTENUATION * sp * mix(vec3(0.04), ALBEDO, METALLIC) * 2.0;
