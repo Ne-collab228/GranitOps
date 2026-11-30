@@ -114,6 +114,15 @@ func _draw_mini(p: Player) -> void:
 		var pos: Vector3 = g.pos
 		var q := r.position + Vector2((pos.x - x0) / WINDOW, (pos.z - z0) / WINDOW) * MINI
 		_badge(Vector2(clampf(q.x, inner.position.x, inner.end.x), clampf(q.y, inner.position.y, inner.end.y)), 7.0, g)
+	if Net.online:
+		for id in Net.avatars:
+			var av: NetAvatar = Net.avatars[id]
+			if not is_instance_valid(av) or not av._got or av.dead:
+				continue
+			var mq := r.position + Vector2((av.global_position.x - x0) / WINDOW, (av.global_position.z - z0) / WINDOW) * MINI
+			if r.has_point(mq):
+				ub.draw_circle(mq, 4.5, Color(0, 0, 0, 0.8))
+				_player_arrow(mq, -av._yaw_to, 0.85, NetAvatar.TINTS[av.tint_i % NetAvatar.TINTS.size()])
 	var pq := r.position + Vector2((p.global_position.x - x0) / WINDOW, (p.global_position.z - z0) / WINDOW) * MINI
 	_player_arrow(pq, -p.yaw, 1.0, Color(0.95, 0.95, 0.55))
 	ub.draw_rect(r, Color(0, 0, 0, 0.85), false, 2.0)
@@ -149,6 +158,19 @@ func _draw_full(p: Player) -> void:
 		else:
 			_badge(q, 12.0, g)
 		ub.text(q + Vector2(16, 5), String(g.title), 13, Color(1, 1, 1, 0.5 if g.done else 0.95))
+	if Net.online:
+		for id in Net.avatars:
+			var av: NetAvatar = Net.avatars[id]
+			if not is_instance_valid(av) or not av._got:
+				continue
+			var mq := o + Vector2(av.global_position.x, av.global_position.z) * sc
+			var mc: Color = NetAvatar.TINTS[av.tint_i % NetAvatar.TINTS.size()]
+			if av.dead:
+				ub.draw_line(mq + Vector2(-4, -4), mq + Vector2(4, 4), Color(0.7, 0.7, 0.7), 2.0)
+				ub.draw_line(mq + Vector2(-4, 4), mq + Vector2(4, -4), Color(0.7, 0.7, 0.7), 2.0)
+			else:
+				_player_arrow(mq, -av._yaw_to, 1.5, mc)
+				ub.text(mq + Vector2(-40, -10), av.pname, 12, mc, HORIZONTAL_ALIGNMENT_CENTER, 80.0)
 	_player_arrow(o + Vector2(p.global_position.x, p.global_position.z) * sc, -p.yaw, 1.7, Color(0.95, 0.95, 0.55))
 	ub.text(Vector2(r.position.x + side * 0.5 - 10, r.position.y + 20), "С", 16, Color(1, 1, 1, 0.85), HORIZONTAL_ALIGNMENT_CENTER, 20.0)
 	ub.text(Vector2(0, size.y - 18), "КАРТА  ·  стрелка - вы, цифры - цели, Э - эвакуация, синие - боезапас  ·  M или касание - закрыть", 14, Color(1, 1, 1, 0.8), HORIZONTAL_ALIGNMENT_CENTER, size.x)

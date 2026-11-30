@@ -103,6 +103,7 @@ func _ready() -> void:
 	map = MapView.new()
 	map.hud = self
 	add_child(map)
+	Net.mate_event.connect(_mate_event)
 	if "--mapshot" in OS.get_cmdline_user_args():
 		_mapshot()
 	if Settings.touch_ui:
@@ -510,6 +511,8 @@ func _draw_hud(c: Control, p: Player) -> void:
 			ub.static_mode = false
 		if not map.open and not _dbg_hide.has("marks"):
 			_goal_marks(c, p, mis)
+	if Net.online and Net.in_match:
+		_mate_hud(c, p)
 		for o in mis.objectives:
 			var done: bool = o.done
 			var locked: bool = o.get("locked", false)
@@ -580,3 +583,118 @@ func _draw_hud(c: Control, p: Player) -> void:
 		text(c, Vector2(ctr.x - 400.0, 128.0), message, 20, mc2, HORIZONTAL_ALIGNMENT_CENTER, 800.0)
 	if Settings.data.show_fps:
 		text(c, Vector2(22, sz.y - 14.0), "%d FPS · %d%%" % [Engine.get_frames_per_second(), int(Settings.dyn_scale * 100.0)], 12, white)
+
+
+# === Товарищи ===
+## Кооператив: метки над товарищами, стрелки у края, список отряда и лента событий. Только при Net.online.
+## Всё через UiBatch (фигуры — атлас, текст — последним); новых вызовов отрисовки нет.
+const MATE_FAR := 150.0
+var mate_feed: Array = []  # [текст, осталось секунд, цвет]
+
+
+func _mate_color(av: NetAvatar) -> Color:
+	return NetAvatar.TINTS[av.tint_i % NetAvatar.TINTS.size()]
+
+
+func _mate_event(peer: int, kind: String) -> void:
+	if not Net.online:
+		return
+	var av: NetAvatar = Net.avatars.get(peer)
+	var nm := String(Net.players.get(peer, {}).get("name", "Игрок"))
+	var what := {"joined": "подключился", "died": "погиб", "respawned": "возродился"}.get(kind, "") as String
+	if what == "":
+		return
+	mate_feed.append([nm + " " + what, 5.0, _mate_color(av) if av != null else Color(1, 1, 1)])
+	while mate_feed.size() > 4:
+		mate_feed.pop_front()
+
+
+func _mate_x(at: Vector2, r: float, col: Color) -> void:
+	ub.draw_line(at + Vector2(-r, -r), at + Vector2(r, r), Color(0, 0, 0, 0.6), 4.0)
+	ub.draw_line(at + Vector2(-r, r), at + Vector2(r, -r), Color(0, 0, 0, 0.6), 4.0)
+	ub.draw_line(at + Vector2(-r, -r), at + Vector2(r, r), col, 2.0)
+	ub.draw_line(at + Vector2(-r, r), at + Vector2(r, -r), col, 2.0)
+
+
+func _mate_hud(c: Control, p: Player) -> void:
+	var delta := get_process_delta_time()
+	for f in mate_feed:
+		f[1] = float(f[1]) - delta
+	while not mate_feed.is_empty() and float(mate_feed[0][1]) <= 0.0:
+		mate_feed.pop_front()
+	var sz := c.size
+	var ctr := sz * 0.5
+	var cam := p.cam
+	var k := sz / Vector2(c.get_viewport_rect().size)
+	var inv := cam.global_transform.affine_inverse()
+	var grey := Color(0.62, 0.62, 0.62, 0.9)
+	var rows: Array = []
+	for id in Net.avatars:
+		var av: NetAvatar = Net.avatars[id]
+		if not is_instance_valid(av):
+			continue
+		rows.append(av)
+		if p.dead or not av._got:
+			continue
+		var col := grey if av.dead else _mate_color(av)
+		var wp: Vector3 = av.global_position + Vector3(0, 2.0 if av.dead else 2.35, 0)
+		var dist: float = cam.global_position.distance_to(wp)
+		var behind := cam.is_position_behind(wp)
+		var sp: Vector2 = cam.unproject_position(wp) * k
+		var inside := not behind and sp.is_finite() and sp.x > 30.0 and sp.x < sz.x - 30.0 and sp.y > 60.0 and sp.y < sz.y - 50.0
+		if inside:
+			var a := 1.0 if dist > 20.0 else 0.8
+			if av.dead:
+				_mate_x(sp + Vector2(0, -8), 6.0, col)
+			else:
+				ub.tri(Rect2(sp.x - 7.0, sp.y - 13.0, 14.0, 12.0), Color(col, a), true, Color(0, 0, 0, 0.7))
+			if dist <= MATE_FAR:
+				text(c, sp + Vector2(-60, -18 if not av.dead else -20), "%s  %dм" % [av.pname, int(dist)], 12, Color(col, 0.95), HORIZONTAL_ALIGNMENT_CENTER, 120.0)
+		else:
+			# вне экрана: стрелка у края в сторону товарища
+			var lp: Vector3 = inv * wp
+			var dir := Vector2(lp.x, -lp.y)
+			if dir.length() < 0.001 or behind and absf(lp.x) < 0.01:
+				dir = Vector2(1, 0) if dir.length() < 0.001 else Vector2(signf(dir.x) if dir.x != 0.0 else 1.0, dir.y).normalized()
+			dir = dir.normalized()
+			var sx := (ctr.x - 40.0) / maxf(absf(dir.x), 0.0001)
+			var sy := (ctr.y - 70.0) / maxf(absf(dir.y), 0.0001)
+			var at := ctr + dir * minf(sx, sy)
+			var perp := Vector2(-dir.y, dir.x)
+			var pts := PackedVector2Array([at + dir * 11.0, at - dir * 7.0 + perp * 8.0, at - dir * 3.0, at - dir * 7.0 - perp * 8.0])
+			ub.draw_colored_polygon(pts, Color(col, 0.95))
+			pts.append(pts[0])
+			ub.draw_polyline(pts, Color(0, 0, 0, 0.7), 1.2)
+			if dist <= MATE_FAR:
+				var tp := at - dir * 20.0
+				text(c, tp + Vector2(-60, 4), av.pname, 12, Color(col, 0.95), HORIZONTAL_ALIGNMENT_CENTER, 120.0)
+
+	# --- список отряда: справа сверху под кнопкой паузы
+	var x := sz.x - 196.0
+	var y := 78.0
+	for av in rows:
+		var col2 := _mate_color(av)
+		var gone: bool = av.dead
+		ub.draw_rect(Rect2(x - 8.0, y - 14.0, 190.0, 34.0), Color(0, 0, 0, 0.35))
+		ub.draw_rect(Rect2(x - 8.0, y - 14.0, 3.0, 34.0), Color(col2, 0.5 if gone else 0.95))
+		var nm: String = av.pname
+		if nm.length() > 11:
+			nm = nm.substr(0, 10) + ".."
+		text(c, Vector2(x, y), nm, 13, Color(0.7, 0.7, 0.7) if gone else Color(1, 1, 1, 0.95))
+		var inveh: bool = av.vehicle != null
+		if gone:
+			text(c, Vector2(x + 82.0, y), "погиб", 12, Color(1.0, 0.45, 0.4), HORIZONTAL_ALIGNMENT_RIGHT, 92.0)
+		elif inveh:
+			text(c, Vector2(x + 82.0, y), "в машине", 12, Color(0.7, 0.85, 1.0), HORIZONTAL_ALIGNMENT_RIGHT, 92.0)
+		else:
+			text(c, Vector2(x + 82.0, y), "%d" % av.hp_net, 12, Color(1, 1, 1, 0.8), HORIZONTAL_ALIGNMENT_RIGHT, 92.0)
+		var f := 0.0 if gone else clampf(av.hp_net / 100.0, 0.0, 1.0)
+		ub.draw_rect(Rect2(x, y + 5.0, 174.0, 6.0), Color(0, 0, 0, 0.5))
+		ub.draw_rect(Rect2(x, y + 5.0, 174.0 * f, 6.0), Color(0.85, 0.2, 0.15) if av.hp_net < 35 else Color(col2, 0.9))
+		y += 38.0
+
+	# --- лента событий под списком
+	for f in mate_feed:
+		var fa := clampf(float(f[1]), 0.0, 1.0)
+		text(c, Vector2(sz.x - 204.0, y + 8.0), String(f[0]), 13, Color(f[2] as Color, fa), HORIZONTAL_ALIGNMENT_RIGHT, 196.0)
+		y += 18.0

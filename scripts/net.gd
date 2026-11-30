@@ -30,6 +30,12 @@ signal match_started(map_id: int)
 ## Внутреннее: клиент получил мир от хоста (main.gd ждёт его после загрузки карты).
 signal world_ready(world_info: Dictionary)
 
+# === HUD товарищей ===
+## Событие товарища для ленты HUD: kind = "joined" (появился в матче после старта), "died", "respawned".
+## "left" не нужен — «отключился» показывает _msg_all (у клиентов — _msg).
+signal mate_event(peer: int, kind: String)
+# === конец: HUD товарищей ===
+
 const PORT := 24680
 const MAX_PLAYERS := 4
 const PLAYER_HZ := 20.0
@@ -442,6 +448,8 @@ func _make_avatar(id: int) -> NetAvatar:
 	Game.main.world.add_child(av)
 	avatars[id] = av
 	Game.targets.append(av)  # у клиента ИИ нет, но список общий (дистанции, Game.nearest_target)
+	if _match_t > 8.0:
+		mate_event.emit(id, "joined")  # HUD товарищей: на старте матча отряд появляется разом — без сообщений
 	return av
 
 

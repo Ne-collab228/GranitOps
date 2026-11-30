@@ -52,6 +52,7 @@ func _ready() -> void:
 	label.no_depth_test = true
 	label.modulate = TINTS[tint_i % TINTS.size()]
 	label.position = Vector3(0, 2.15, 0)
+	label.visible = false  # имя и маркер рисует HUD (Hud._mate_marks): ни одного лишнего вызова отрисовки
 	label.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(label)
 	_from = global_position
@@ -98,6 +99,7 @@ func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bo
 	velocity = vel
 	if dead_ != dead:
 		dead = dead_
+		Net.mate_event.emit(peer, "died" if dead else "respawned")  # HUD товарищей
 		if dead:
 			state = St.DEAD
 			dead_t = 0.0
