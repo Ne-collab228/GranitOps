@@ -437,8 +437,10 @@ static func _laid(s: String, size: int, f: Font) -> Laid:
 
 ## -- --glyphts: рисовать глифы через TextServer (как раньше) — для сравнения картинки и времени
 static var glyph_ts := "--glyphts" in OS.get_cmdline_user_args()
-## -- --nostatictext: без неподвижного слоя текста (сравнение)
-static var no_static := "--nostatictext" in OS.get_cmdline_user_args()
+## Неподвижный слой текста по умолчанию выключен: отдельный элемент холста не склеивается в пакет с остальным
+## текстом (+3–4 вызова отрисовки), а после исправления кэша раскладки весь текст HUD стоит ~0.2 мс на ПК.
+## -- --statictext — включить (сравнение).
+static var no_static := not ("--statictext" in OS.get_cmdline_user_args())
 # строки кадра (переиспользуются, без выделения памяти)
 var _f_laid: Array[Laid] = []
 var _f_pen := PackedVector2Array()
