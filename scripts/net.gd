@@ -695,7 +695,7 @@ func _send_bots() -> void:
 		_bot_rec.encode_s8(off + 9, pt)
 		_bot_rec.encode_u8(off + 10, f)
 		# подпись без выделения памяти: поля, упакованные в одно 64-битное число
-		_bot_key[m] = (x & 0xFFFF) | ((y & 0xFFFF) << 16) | ((z & 0xFFFF) << 32) | (yw << 48) | ((pt & 0xFF) << 56) ^ (f << 44)
+		_bot_key[m] = ((x & 0xFFFF) | ((y & 0xFFFF) << 16) | ((z & 0xFFFF) << 32) | (yw << 48) | ((pt & 0xFF) << 56)) ^ (f << 44)
 		_bot_pos[m] = gp
 		_bot_idx[m] = i
 		m += 1
@@ -848,7 +848,7 @@ func _c_shot(origin: Vector3, dirs: PackedVector3Array, slot: int) -> void:
 		return
 	slot = clampi(slot, 0, 3)
 	var av: NetAvatar = avatars[id]
-	if not is_instance_valid(av) or av.dead or av._to.distance_to(origin) > 6.0:
+	if not is_instance_valid(av) or av.dead or av._to.distance_to(origin) > (36.0 if av.vehicle != null else 6.0):  # из машины до 33 м/с + задержка снапшота
 		return  # выстрел не от своего аватара (или мёртвого) — не принимать
 	for k in dirs.size():
 		dirs[k] = dirs[k].normalized()
