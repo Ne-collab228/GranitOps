@@ -211,6 +211,8 @@ func _kbd_shift(on: bool) -> void:
 	var panel: Control = _ip_edit.get_parent().get_parent()
 	if on:
 		await get_tree().create_timer(0.35).timeout  # высота клавиатуры известна не сразу
+		if not is_inside_tree() or not is_instance_valid(panel) or not is_instance_valid(_ip_edit):
+			return  # лобби закрыли, пока ждали
 	var sh := -clampf(float(DisplayServer.virtual_keyboard_get_height()) * 0.5, 0.0, 200.0) if on and _ip_edit.has_focus() else 0.0
 	panel.offset_top = 30.0 + sh
 	panel.offset_bottom = -30.0 + sh
