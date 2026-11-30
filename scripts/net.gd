@@ -1,0 +1,1060 @@
+extends Node
+## Сеть: кооператив по LAN (точка доступа телефона), до 4 игроков. Автозагрузка "Net".
+## Хост-авторитетная схема: хост — обычная игра + сервер (ИИ ботов, машины, миссия, попадания по ботам).
+## Клиент шлёт своё состояние (позиция/поворот/присед/оружие/здоровье — своё здоровье считает сам) и события
+## (выстрел, граната, действие с целью, посадка в машину); рисует то, что прислал хост.
+## Горячий путь — PackedByteArray с квантованием (без словарей со строками), снапшоты unreliable_ordered,
+## события reliable. Одиночная игра: online = false — все хуки в коде выходят на первой проверке.
+
+signal peers_changed
+signal joined
+signal join_failed(reason: String)
+signal disconnected(reason: String)
+signal match_started(map_id: int)
+## Внутреннее: клиент получил мир от хоста (main.gd ждёт его после загрузки карты).
+signal world_ready(world: Dictionary)
+
+const PORT := 24680
+const MAX_PLAYERS := 4
+const PLAYER_HZ := 20.0
+const BOT_HZ := 10.0
+const BOT_RANGE := 250.0
+const SHOT_RANGE := 600.0
+const ST_SIZE := 23
+const BOT_SIZE := 11
+const VEH_SIZE := 24
+const RESPAWN_T := 12.0
+const EVAC_WAIT := 45.0
+
+var online := false
+## peer_id -> {name: String} (включая себя; хост — id 1).
+var players := {}
+var my_name := "Боец"
+## Причина последнего отключения (меню может показать после возврата).
+var last_message := ""
+## Матч идёт: мир загружен и синхронизируется.
+var in_match := false
+## Матч назначен (после start_match до выхода в меню): main.gd при загрузке сцены идёт сетевым путём.
+var match_pending := false
+var match_map := -1
+## Товарищи: peer_id -> NetAvatar.
+var avatars := {}
+## Оружие игроков: peer_id -> [[sound, vol, pitch, speed, dmg, drag, noise, tracer], ...] по слотам.
+var loadouts := {}
+## Счётчики трафика (байт полезной нагрузки, своё измерение) и ENet (с заголовками) — для --nettest.
+var bytes_out := 0
+var bytes_in := 0
+
+var _peer: ENetMultiplayerPeer
+var _joining := false
+var _join_t := 0.0
+var _loaded := {}
+var _send_acc := 0.0
+var _bot_acc := 0.0
+var _tick := 0
+var _sent_sig := {}  # peer -> {eid: sig}
+var _state_buf := PackedByteArray()
+var _evac_t := -1.0
+var _evac_msg_t := 0.0
+var _alive_t := 0.0
+var _ended := false
+var _enet_t := 0.0
+var enet_rate_out := 0.0
+var enet_rate_in := 0.0
+
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	multiplayer.peer_connected.connect(_on_peer_connected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	multiplayer.connected_to_server.connect(_on_connected)
+	multiplayer.connection_failed.connect(_on_connection_failed)
+	multiplayer.server_disconnected.connect(_on_server_lost)
+	var nm := String(Settings.data.get("player_name", ""))
+	if nm != "":
+		my_name = nm
+	else:
+		my_name = "Боец %d" % (randi() % 90 + 10)
+	_state_buf.resize(ST_SIZE)
+
+
+func is_host() -> bool:
+	return online and multiplayer.is_server()
+
+
+func is_client() -> bool:
+	return online and not multiplayer.is_server()
+
+
+func my_id() -> int:
+	return multiplayer.get_unique_id() if online else 1
+
+
+static func version() -> String:
+	return str(ProjectSettings.get_setting("application/config/version", "?"))
+
+
+# ================================================================== подключение
+func host(port := PORT) -> Error:
+	leave()
+	_peer = ENetMultiplayerPeer.new()
+	var err := _peer.create_server(port, MAX_PLAYERS + 2)
+	if err != OK:
+		_peer = null
+		return err
+	multiplayer.multiplayer_peer = _peer
+	online = true
+	players = {1: {"name": my_name}}
+	last_message = ""
+	peers_changed.emit()
+	Blackbox.event("сеть: хост, порт %d" % port)
+	return OK
+
+
+func join(ip: String, port := PORT) -> Error:
+	leave()
+	_peer = ENetMultiplayerPeer.new()
+	var err := _peer.create_client(ip, port)
+	if err != OK:
+		_peer = null
+		return err
+	multiplayer.multiplayer_peer = _peer
+	_joining = true
+	_join_t = 0.0
+	last_message = ""
+	Blackbox.event("сеть: подключение к %s:%d" % [ip, port])
+	return OK
+
+
+func leave() -> void:
+	var was := online or _joining
+	if _peer:
+		_peer.close()
+	_peer = null
+	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	online = false
+	_joining = false
+	players.clear()
+	loadouts.clear()
+	_loaded.clear()
+	in_match = false
+	match_pending = false
+	_clear_avatars()
+	if was:
+		peers_changed.emit()
+
+
+func _clear_avatars() -> void:
+	for id in avatars:
+		var av: NetAvatar = avatars[id]
+		if is_instance_valid(av):
+			av.queue_free()
+	avatars.clear()
+	if Game.player:
+		Game.targets = [Game.player]
+
+
+func _on_connected() -> void:
+	_hello.rpc_id(1, version(), my_name)
+
+
+func _on_connection_failed() -> void:
+	_fail("Не удалось подключиться к хосту")
+
+
+func _fail(reason: String) -> void:
+	_joining = false
+	leave()
+	join_failed.emit(reason)
+
+
+func _on_server_lost() -> void:
+	var in_game := in_match or match_pending
+	last_message = "Связь с хостом потеряна"
+	leave()
+	disconnected.emit(last_message)
+	if in_game and Game.main:
+		Game.main.restart(false)
+
+
+func _on_peer_connected(_id: int) -> void:
+	pass
+
+
+func _on_peer_disconnected(id: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var nm := String(players.get(id, {}).get("name", "Игрок"))
+	players.erase(id)
+	loadouts.erase(id)
+	_loaded.erase(id)
+	_sent_sig.erase(id)
+	if avatars.has(id):
+		var av: NetAvatar = avatars[id]
+		if is_instance_valid(av):
+			_drop_vehicle_of(id)
+			Game.targets.erase(av)
+			av.queue_free()
+		avatars.erase(id)
+		_msg_all(nm + " отключился")
+	_plist.rpc(players)
+	peers_changed.emit()
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _hello(ver: String, pname: String) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if ver != version():
+		_kick(id, "Разные версии игры (у хоста %s, у вас %s)" % [version(), ver])
+	elif players.size() >= MAX_PLAYERS:
+		_kick(id, "Группа заполнена (до %d игроков)" % MAX_PLAYERS)
+	elif in_match or match_pending:
+		_kick(id, "Игра уже идёт — дождитесь конца операции")
+	else:
+		players[id] = {"name": pname.substr(0, 20)}
+		_welcome.rpc_id(id, players)
+		_plist.rpc(players)
+		peers_changed.emit()
+
+
+func _kick(id: int, reason: String) -> void:
+	_reject.rpc_id(id, reason)
+	get_tree().create_timer(0.5).timeout.connect(func():
+		if _peer and is_host():
+			_peer.disconnect_peer(id))
+
+
+@rpc("authority", "call_remote", "reliable")
+func _welcome(plist: Dictionary) -> void:
+	_joining = false
+	online = true
+	players = plist
+	joined.emit()
+	peers_changed.emit()
+
+
+@rpc("authority", "call_remote", "reliable")
+func _reject(reason: String) -> void:
+	_fail(reason)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _plist(plist: Dictionary) -> void:
+	players = plist
+	peers_changed.emit()
+
+
+# ================================================================== матч
+## Хост из лобби: все загружают карту map_id; отряд появляется вместе у точки старта.
+func start_match(map_id: int) -> void:
+	if not is_host():
+		return
+	_match.rpc(map_id)
+
+
+@rpc("authority", "call_local", "reliable")
+func _match(map_id: int) -> void:
+	match_map = map_id
+	match_pending = true
+	in_match = false
+	_ended = false
+	_evac_t = -1.0
+	_loaded.clear()
+	_sent_sig.clear()
+	loadouts.clear()
+	avatars.clear()
+	Settings.data.map = map_id
+	Engine.set_meta("map_arg_done", true)
+	match_started.emit(map_id)
+	if Game.main:
+		Game.main.restart(true)
+
+
+## Вернуться всем в лобби (хост вышел в меню из боя/итогов).
+func to_lobby() -> void:
+	if is_host():
+		_lobby.rpc()
+	match_pending = false
+	in_match = false
+
+
+@rpc("authority", "call_remote", "reliable")
+func _lobby() -> void:
+	match_pending = false
+	in_match = false
+	last_message = "Хост вернулся в меню"
+	if Game.main:
+		Game.main.restart(false)
+
+
+## Клиент: карта загружена — ждём мир от хоста.
+func client_loaded() -> void:
+	_c_loaded.rpc_id(1)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_loaded() -> void:
+	_loaded[multiplayer.get_remote_sender_id()] = true
+
+
+## Хост: ждать, пока карту загрузят все (не дольше timeout с).
+func host_wait_loaded(timeout := 150.0) -> void:
+	var t := 0.0
+	while t < timeout:
+		var all := true
+		for id in players:
+			if id != 1 and not _loaded.has(id):
+				all = false
+		if all:
+			return
+		await get_tree().process_frame
+		t += get_process_delta_time()
+
+
+## Порядковый номер игрока (хост — 0) — для расстановки у точки старта.
+func index_of(id: int) -> int:
+	var ids := players.keys()
+	ids.sort()
+	return maxi(0, ids.find(id))
+
+
+## Хост: миссия запущена (игрок, боты, машины созданы) — разослать мир клиентам.
+func host_go(spawn: Vector3, yaw: float) -> void:
+	var en: Array = []
+	for e in Game.enemies:
+		en.append([e.kind, e.global_position, e.yaw])
+	var vs: Array = []
+	for v in Game.vehicles:
+		vs.append([v.vid, v.color_i, v.global_transform])
+	var w := {"spawn": spawn, "yaw": yaw, "enemies": en, "vehicles": vs}
+	for id in players:
+		if id != 1 and _loaded.has(id):
+			_go.rpc_id(id, w)
+	_begin()
+
+
+@rpc("authority", "call_remote", "reliable")
+func _go(w: Dictionary) -> void:
+	world_ready.emit(w)
+
+
+## Обе стороны: игрок создан — аватары товарищей, своё оружие.
+func _begin() -> void:
+	in_match = true
+	_ended = false
+	_evac_t = -1.0
+	Game.targets = [Game.player]
+	for id in players:
+		if id != my_id():
+			_make_avatar(int(id))
+	var lo: Array = []
+	for d in Game.player.weapons.defs:
+		lo.append([String(d.sound), float(d.vol), float(d.pitch), float(d.speed), float(d.dmg), float(d.drag), float(d.noise), int(d.tracer)])
+	loadouts[my_id()] = lo
+	if is_host():
+		_loadouts.rpc(loadouts)
+	else:
+		_c_loadout.rpc_id(1, lo)
+
+
+## Клиент: мир получен, игрок создан.
+func client_begin() -> void:
+	_begin()
+
+
+func _make_avatar(id: int) -> NetAvatar:
+	if avatars.has(id):
+		return avatars[id]
+	var av := NetAvatar.new()
+	av.peer = id
+	av.pname = String(players.get(id, {}).get("name", "Игрок"))
+	av.tint_i = index_of(id)
+	var p: Player = Game.player
+	av.setup({"kind": 0, "pos": p.global_position + Vector3(2.0 * av.tint_i, 0, 0), "yaw": p.yaw, "route": PackedVector3Array(), "hold": true})
+	Game.main.world.add_child(av)
+	avatars[id] = av
+	if is_host():
+		Game.targets.append(av)
+	return av
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_loadout(lo: Array) -> void:
+	loadouts[multiplayer.get_remote_sender_id()] = lo
+	_loadouts.rpc(loadouts)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _loadouts(d: Dictionary) -> void:
+	var mine: Variant = loadouts.get(my_id())
+	loadouts = d
+	if mine != null:
+		loadouts[my_id()] = mine
+
+
+# ================================================================== кадр
+func _process(delta: float) -> void:
+	if _joining:
+		_join_t += delta
+		if _join_t > 8.0:
+			_fail("Хост не отвечает")
+		return
+	if not online:
+		return
+	_enet_t += delta
+	if _enet_t >= 1.0 and _peer and _peer.host:
+		enet_rate_out = _peer.host.pop_statistic(ENetConnection.HOST_TOTAL_SENT_DATA) / _enet_t
+		enet_rate_in = _peer.host.pop_statistic(ENetConnection.HOST_TOTAL_RECEIVED_DATA) / _enet_t
+		_enet_t = 0.0
+	if not in_match or not Game.playing or Game.player == null:
+		return
+	var t0 := Time.get_ticks_usec()
+	_send_acc += delta
+	if _send_acc >= 1.0 / PLAYER_HZ:
+		_send_acc = fmod(_send_acc, 1.0 / PLAYER_HZ)
+		_tick += 1
+		if is_host():
+			_send_players()
+			_send_vehicles()
+		else:
+			_write_local(_state_buf, 0)
+			bytes_out += ST_SIZE
+			_c_state.rpc_id(1, _state_buf)
+	if is_host():
+		_bot_acc += delta
+		if _bot_acc >= 1.0 / BOT_HZ:
+			_bot_acc = fmod(_bot_acc, 1.0 / BOT_HZ)
+			_send_bots()
+		_host_rules(delta)
+	Prof.add(Prof.MAP, Time.get_ticks_usec() - t0)
+
+
+# ------------------------------------------------------------------ состояние игрока (23 байта)
+func _write_local(b: PackedByteArray, off: int) -> void:
+	var p: Player = Game.player
+	var pos := p.global_position
+	b.encode_float(off, pos.x)
+	b.encode_float(off + 4, pos.y)
+	b.encode_float(off + 8, pos.z)
+	b.encode_u16(off + 12, int(fposmod(p.yaw, TAU) / TAU * 65535.0))
+	b.encode_s8(off + 14, clampi(int(p.pitch / 1.5 * 127.0), -127, 127))
+	var f := 0
+	if p.crouching:
+		f |= 1
+	if p.dead:
+		f |= 2
+	if p.sprinting:
+		f |= 4
+	if p.fired_recently():
+		f |= 8
+	b.encode_u8(off + 15, f)
+	b.encode_u8(off + 16, p.weapons.cur)
+	b.encode_u8(off + 17, clampi(int(p.hp), 0, 255))
+	var vi := 255
+	var st := 0.0
+	var th := 0.0
+	if p.vehicle:
+		vi = p.vehicle.net_id
+		st = p.vehicle.steer_in
+		th = p.vehicle.throttle_in
+	b.encode_u8(off + 18, vi)
+	b.encode_s8(off + 19, clampi(int(st * 127.0), -127, 127))
+	b.encode_s8(off + 20, clampi(int(th * 127.0), -127, 127))
+	b.encode_s8(off + 21, clampi(int(p.velocity.x * 10.0), -127, 127))
+	b.encode_s8(off + 22, clampi(int(p.velocity.z * 10.0), -127, 127))
+
+
+func _read_state(id: int, b: PackedByteArray, off: int) -> void:
+	var av: NetAvatar = avatars.get(id)
+	if av == null or not is_instance_valid(av):
+		return
+	var pos := Vector3(b.decode_float(off), b.decode_float(off + 4), b.decode_float(off + 8))
+	var yaw := b.decode_u16(off + 12) / 65535.0 * TAU
+	var pitch := b.decode_s8(off + 14) / 127.0 * 1.5
+	var f := b.decode_u8(off + 15)
+	av.slot = b.decode_u8(off + 16)
+	av.hp_net = b.decode_u8(off + 17)
+	var vi := b.decode_u8(off + 18)
+	var veh: Vehicle = null
+	if vi < Game.vehicles.size():
+		veh = Game.vehicles[vi]
+	av.steer = b.decode_s8(off + 19) / 127.0
+	av.throttle = b.decode_s8(off + 20) / 127.0
+	var vel := Vector3(b.decode_s8(off + 21) / 10.0, 0.0, b.decode_s8(off + 22) / 10.0)
+	av.net_state(pos, yaw, pitch, f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0, veh, vel)
+	if is_host() and veh != null and veh.net_driver == id:
+		veh.steer_in = av.steer
+		veh.throttle_in = av.throttle
+
+
+@rpc("any_peer", "call_remote", "unreliable_ordered", 1)
+func _c_state(b: PackedByteArray) -> void:
+	bytes_in += b.size()
+	if b.size() == ST_SIZE:
+		_read_state(multiplayer.get_remote_sender_id(), b, 0)
+
+
+## Хост → все: состояние всех игроков (каждому — без него самого).
+func _send_players() -> void:
+	var ids: Array = players.keys()
+	if ids.size() < 2:
+		return
+	for to in ids:
+		if to == 1:
+			continue
+		var n := ids.size() - 1
+		var b := PackedByteArray()
+		b.resize(1 + n * (4 + ST_SIZE))
+		b.encode_u8(0, n)
+		var off := 1
+		for id in ids:
+			if id == to:
+				continue
+			b.encode_u32(off, id)
+			if id == 1:
+				_write_local(b, off + 4)
+			else:
+				_write_avatar(avatars.get(id), b, off + 4)
+			off += 4 + ST_SIZE
+		bytes_out += b.size()
+		_s_players.rpc_id(to, b)
+
+
+func _write_avatar(av: NetAvatar, b: PackedByteArray, off: int) -> void:
+	if av == null or not is_instance_valid(av):
+		return
+	var pos := av._to
+	b.encode_float(off, pos.x)
+	b.encode_float(off + 4, pos.y)
+	b.encode_float(off + 8, pos.z)
+	b.encode_u16(off + 12, int(fposmod(av._yaw_to, TAU) / TAU * 65535.0))
+	b.encode_s8(off + 14, clampi(int(av.aim_pitch / 1.5 * 127.0), -127, 127))
+	var f := 0
+	if av.crouching:
+		f |= 1
+	if av.dead:
+		f |= 2
+	if av.sprinting:
+		f |= 4
+	if av.fired_recently():
+		f |= 8
+	b.encode_u8(off + 15, f)
+	b.encode_u8(off + 16, av.slot)
+	b.encode_u8(off + 17, av.hp_net)
+	b.encode_u8(off + 18, av.vehicle.net_id if av.vehicle else 255)
+	b.encode_s8(off + 19, 0)
+	b.encode_s8(off + 20, 0)
+	b.encode_s8(off + 21, clampi(int(av.velocity.x * 10.0), -127, 127))
+	b.encode_s8(off + 22, clampi(int(av.velocity.z * 10.0), -127, 127))
+
+
+@rpc("authority", "call_remote", "unreliable_ordered", 1)
+func _s_players(b: PackedByteArray) -> void:
+	bytes_in += b.size()
+	if not in_match or b.size() < 1:
+		return
+	var n := b.decode_u8(0)
+	var off := 1
+	for i in n:
+		if off + 4 + ST_SIZE > b.size():
+			return
+		var id := b.decode_u32(off)
+		if id != my_id():
+			if not avatars.has(id) and players.has(id):
+				_make_avatar(id)
+			_read_state(id, b, off + 4)
+		off += 4 + ST_SIZE
+
+
+# ------------------------------------------------------------------ боты (11 байт, 10 Гц, в радиусе 250 м)
+func _send_bots() -> void:
+	if avatars.is_empty():
+		return
+	var ne := Game.enemies.size()
+	for id in avatars:
+		var av: NetAvatar = avatars[id]
+		if not is_instance_valid(av):
+			continue
+		var c := av._to
+		if not _sent_sig.has(id):
+			_sent_sig[id] = {}
+		var sig: Dictionary = _sent_sig[id]
+		var b := PackedByteArray()
+		b.resize(2 + 64 * BOT_SIZE)
+		var n := 0
+		var r2 := BOT_RANGE * BOT_RANGE
+		for i in ne:
+			var e: Enemy = Game.enemies[i]
+			if e.state == Enemy.St.DEAD or e.global_position.distance_squared_to(c) > r2:
+				continue
+			var x := clampi(roundi(e.global_position.x * 16.0), -32768, 32767)
+			var y := clampi(roundi(e.global_position.y * 32.0), -32768, 32767)
+			var z := clampi(roundi(e.global_position.z * 16.0), -32768, 32767)
+			var yw := int(fposmod(e.yaw, TAU) / TAU * 256.0) & 255
+			var pt := clampi(int(e.aim_pitch / 1.2 * 127.0), -127, 127)
+			var f := 0
+			if e.state == Enemy.St.COMBAT:
+				f = 2
+			elif e.state == Enemy.St.INVESTIGATE:
+				f = 1
+			if e.want_crouch:
+				f |= 4
+			if e.sees and e.react_t <= 0.4:
+				f |= 8
+			var s := hash([x, y, z, yw, pt, f])
+			if int(sig.get(i, -1)) == s and (_tick + i) % 20 != 0:
+				continue
+			sig[i] = s
+			var off := 2 + n * BOT_SIZE
+			if off + BOT_SIZE > b.size():
+				b.resize(off + 32 * BOT_SIZE)
+			b.encode_u16(off, i)
+			b.encode_s16(off + 2, x)
+			b.encode_s16(off + 4, y)
+			b.encode_s16(off + 6, z)
+			b.encode_u8(off + 8, yw)
+			b.encode_s8(off + 9, pt)
+			b.encode_u8(off + 10, f)
+			n += 1
+		if n == 0:
+			continue
+		b.resize(2 + n * BOT_SIZE)
+		b.encode_u16(0, n)
+		bytes_out += b.size()
+		_s_bots.rpc_id(id, b)
+
+
+@rpc("authority", "call_remote", "unreliable_ordered", 2)
+func _s_bots(b: PackedByteArray) -> void:
+	bytes_in += b.size()
+	if not in_match or b.size() < 2:
+		return
+	var n := b.decode_u16(0)
+	for k in n:
+		var off := 2 + k * BOT_SIZE
+		if off + BOT_SIZE > b.size():
+			return
+		var i := b.decode_u16(off)
+		if i >= Game.enemies.size():
+			continue
+		var e: Enemy = Game.enemies[i]
+		var pos := Vector3(b.decode_s16(off + 2) / 16.0, b.decode_s16(off + 4) / 32.0, b.decode_s16(off + 6) / 16.0)
+		e.net_apply(pos, b.decode_u8(off + 8) / 256.0 * TAU, b.decode_s8(off + 9) / 127.0 * 1.2, b.decode_u8(off + 10))
+
+
+# ------------------------------------------------------------------ машины (24 байта, 20 Гц для движущихся)
+func _send_vehicles() -> void:
+	if avatars.is_empty() or Game.vehicles.is_empty():
+		return
+	var b := PackedByteArray()
+	b.resize(1 + Game.vehicles.size() * VEH_SIZE)
+	var n := 0
+	for v in Game.vehicles:
+		if not is_instance_valid(v):
+			continue
+		var moving: bool = not v.dead and (not v.freeze or v._kin) and not v.sleeping
+		if not moving and (_tick + v.net_id) % 40 != 0:
+			continue
+		var off := 1 + n * VEH_SIZE
+		var xf: Transform3D = v.global_transform
+		var q := xf.basis.get_rotation_quaternion()
+		b.encode_u8(off, v.net_id)
+		b.encode_float(off + 1, xf.origin.x)
+		b.encode_float(off + 5, xf.origin.y)
+		b.encode_float(off + 9, xf.origin.z)
+		b.encode_s16(off + 13, roundi(q.x * 32767.0))
+		b.encode_s16(off + 15, roundi(q.y * 32767.0))
+		b.encode_s16(off + 17, roundi(q.z * 32767.0))
+		b.encode_s16(off + 19, roundi(q.w * 32767.0))
+		b.encode_s16(off + 21, clampi(roundi(v.speed * 50.0), -32767, 32767))
+		var f := 0
+		if v.ai or v.player != null or v.net_driver != 0:
+			f |= 1
+		if v.dead:
+			f |= 2
+		b.encode_u8(off + 23, f)
+		n += 1
+	if n == 0:
+		return
+	b.resize(1 + n * VEH_SIZE)
+	b.encode_u8(0, n)
+	for id in avatars:
+		bytes_out += b.size()
+		_s_veh.rpc_id(id, b)
+
+
+@rpc("authority", "call_remote", "unreliable_ordered", 3)
+func _s_veh(b: PackedByteArray) -> void:
+	bytes_in += b.size()
+	if not in_match or b.size() < 1:
+		return
+	var n := b.decode_u8(0)
+	for k in n:
+		var off := 1 + k * VEH_SIZE
+		if off + VEH_SIZE > b.size():
+			return
+		var i := b.decode_u8(off)
+		if i >= Game.vehicles.size():
+			continue
+		var v: Vehicle = Game.vehicles[i]
+		var pos := Vector3(b.decode_float(off + 1), b.decode_float(off + 5), b.decode_float(off + 9))
+		var q := Quaternion(b.decode_s16(off + 13) / 32767.0, b.decode_s16(off + 15) / 32767.0, b.decode_s16(off + 17) / 32767.0, b.decode_s16(off + 19) / 32767.0).normalized()
+		v.net_apply(Transform3D(Basis(q), pos), b.decode_s16(off + 21) / 50.0, b.decode_u8(off + 23))
+
+
+# ================================================================== стрельба
+## Свой выстрел (вызывает Weapons._fire): хост рассылает вспышку/звук/трассер остальным,
+## клиент отправляет хосту — попадания по ботам считает хост.
+func local_shot(origin: Vector3, dirs: PackedVector3Array) -> void:
+	if not in_match:
+		return
+	var slot: int = Game.player.weapons.cur
+	bytes_out += 16 + dirs.size() * 12
+	if is_host():
+		for id in avatars:
+			if _near(id, origin, SHOT_RANGE):
+				_shot_fx.rpc_id(id, 1, origin, dirs, slot)
+	else:
+		_c_shot.rpc_id(1, origin, dirs, slot)
+
+
+func _near(id: int, pos: Vector3, r: float) -> bool:
+	var av: NetAvatar = avatars.get(id)
+	return av != null and is_instance_valid(av) and av._to.distance_squared_to(pos) < r * r
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_shot(origin: Vector3, dirs: PackedVector3Array, slot: int) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	bytes_in += 16 + dirs.size() * 12
+	if not in_match:
+		return
+	_play_shot(id, origin, dirs, slot, false)
+	for to in avatars:
+		if to != id and _near(to, origin, SHOT_RANGE):
+			_shot_fx.rpc_id(to, id, origin, dirs, slot)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _shot_fx(id: int, origin: Vector3, dirs: PackedVector3Array, slot: int) -> void:
+	bytes_in += 16 + dirs.size() * 12
+	if in_match:
+		_play_shot(id, origin, dirs, slot, true)
+
+
+## Чужой выстрел: звук, вспышка, пули. visual — пули без урона (у клиента); у хоста пули настоящие.
+func _play_shot(id: int, origin: Vector3, dirs: PackedVector3Array, slot: int, visual: bool) -> void:
+	var av: NetAvatar = avatars.get(id)
+	if av == null or not is_instance_valid(av) or Game.ballistics == null:
+		return
+	var lo: Array = loadouts.get(id, [])
+	var d: Array = lo[slot] if slot < lo.size() else ["shot_ar", 0.0, 1.0, 880.0, 30.0, 0.25, 90.0, 3]
+	av.shot_fx()
+	var muzzle: Vector3 = origin if av.vehicle else av.muzzle_pos()
+	var listener: Vector3 = Game.player.global_position
+	Sfx.gunshot(String(d[0]), muzzle, listener, float(d[1]))
+	if dirs.size() > 0:
+		Game.fx.flash(muzzle + dirs[0] * 0.12)
+	var tr := int(d[7])
+	for k in dirs.size():
+		Game.ballistics.fire(origin, dirs[k], float(d[3]), float(d[4]), av, true, k == 0 and tr > 0 and randi() % maxi(1, tr) == 0, muzzle, float(d[5]), visual)
+	if not visual:
+		Game.noise(av.global_position, float(d[6]))
+
+
+## Хост: попадание пули/взрыва товарища по боту — сообщить ему (маркер, статистика).
+func hit_confirm(id: int, res: Dictionary, dist: float) -> void:
+	if id == 1 or id == 0:
+		if Game.player:
+			Game.player.on_hit_enemy(res, dist)
+		return
+	_hit.rpc_id(id, bool(res.get("killed", false)), String(res.get("zone", "")) == "head", dist)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _hit(killed: bool, head: bool, dist: float) -> void:
+	if in_match and Game.player:
+		Game.player.on_hit_enemy({"killed": killed, "zone": "head" if head else "body"}, dist)
+
+
+## Хост: выстрел бота — клиентам рядом (их игрок получает урон от своей копии пули).
+func enemy_shot(e: Enemy, origin: Vector3, dir: Vector3, dmg: float, tracer: bool) -> void:
+	if not in_match:
+		return
+	var i := Game.enemies.find(e)
+	if i < 0:
+		return
+	for id in avatars:
+		if _near(id, origin, SHOT_RANGE):
+			bytes_out += 40
+			_e_shot.rpc_id(id, i, origin, dir, dmg, tracer)
+
+
+@rpc("authority", "call_remote", "unreliable")
+func _e_shot(i: int, origin: Vector3, dir: Vector3, dmg: float, tracer: bool) -> void:
+	bytes_in += 40
+	if not in_match or i >= Game.enemies.size() or Game.player == null:
+		return
+	var e: Enemy = Game.enemies[i]
+	var muzzle := e.muzzle_pos()
+	Game.ballistics.fire(origin, dir, 820.0 if e.kind == 2 else 715.0, dmg, e, false, tracer, muzzle, 0.3)
+	Game.fx.flash(muzzle + dir * 0.12)
+	Sfx.gunshot("shot_enemy", muzzle, Game.player.global_position, 2.0 if e.kind == 2 else 0.0)
+	e.recoil_s = 1.0
+	e.mark_t = maxf(e.mark_t, 5.0)
+
+
+func enemy_died(e: Enemy, dir: Vector3) -> void:
+	if not in_match:
+		return
+	var i := Game.enemies.find(e)
+	if i >= 0:
+		_e_die.rpc(i, dir)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _e_die(i: int, dir: Vector3) -> void:
+	if in_match and i < Game.enemies.size():
+		Game.enemies[i].net_die(dir)
+
+
+func enemy_spawned(e: Enemy) -> void:
+	if in_match:
+		_e_spawn.rpc(e.kind, e.global_position, e.yaw)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _e_spawn(kind: int, pos: Vector3, yaw: float) -> void:
+	if in_match and Game.main:
+		Game.main.spawn_puppet(kind, pos, yaw)
+
+
+# ================================================================== гранаты
+## Свой бросок: у всех появляется своя копия гранаты; урон ботам — только от копии хоста.
+func local_grenade(pos: Vector3, vel: Vector3) -> void:
+	if not in_match:
+		return
+	if is_host():
+		_grenade.rpc(pos, vel, 1)
+	else:
+		_c_grenade.rpc_id(1, pos, vel)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_grenade(pos: Vector3, vel: Vector3) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if not in_match:
+		return
+	_spawn_grenade(pos, vel, id)
+	for to in avatars:
+		if to != id:
+			_grenade.rpc_id(to, pos, vel, id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _grenade(pos: Vector3, vel: Vector3, owner_id: int) -> void:
+	if in_match:
+		_spawn_grenade(pos, vel, owner_id)
+
+
+func _spawn_grenade(pos: Vector3, vel: Vector3, owner_id: int) -> void:
+	if Game.fx == null:
+		return
+	var g := Grenade.new()
+	g.owner_peer = owner_id
+	g.position = pos
+	g.linear_velocity = vel
+	Game.fx.get_parent().add_child(g)
+
+
+# ================================================================== миссия
+## Клиент: действие с целью (заряд, разведданные) — решает хост.
+func request_act(id: String) -> void:
+	_c_act.rpc_id(1, id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_act(id: String) -> void:
+	if in_match and Game.mission:
+		Game.mission.host_act(id)
+
+
+## Хост: событие миссии всем клиентам. kind: 0 — заряд установлен, 1 — разведданные, 2 — подрыв.
+func mission_event(kind: int, id: String) -> void:
+	if in_match:
+		_m_act.rpc(kind, id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _m_act(kind: int, id: String) -> void:
+	if in_match and Game.mission:
+		Game.mission.net_event(kind, id)
+
+
+func _msg_all(text: String) -> void:
+	if Game.hud:
+		Game.hud.show_message(text, 4.0)
+	if is_host() and in_match:
+		_msg.rpc(text)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _msg(text: String) -> void:
+	if in_match and Game.hud:
+		Game.hud.show_message(text, 4.0)
+
+
+## Хост: правила кооператива — все погибли → провал; эвакуация (ждём всех живых или таймер).
+func _host_rules(delta: float) -> void:
+	if _ended or Game.main == null or Game.main.ended:
+		return
+	var alive := 0
+	var at_lz := 0
+	var lz := {}
+	if Game.mission:
+		lz = Game.mission._obj("lz")
+	var lz_open: bool = not lz.is_empty() and not bool(lz.get("locked", false))
+	var lzp: Vector3 = lz.get("pos", Vector3.ZERO)
+	var p: Player = Game.player
+	if not p.dead:
+		alive += 1
+		if lz_open and p.global_position.distance_to(lzp) < 7.0:
+			at_lz += 1
+	for id in avatars:
+		var av: NetAvatar = avatars[id]
+		if is_instance_valid(av) and not av.dead:
+			alive += 1
+			if lz_open and av._to.distance_to(lzp) < 7.0:
+				at_lz += 1
+	if alive == 0:
+		_alive_t += delta
+		if _alive_t > 2.0:
+			end_match(false)
+		return
+	_alive_t = 0.0
+	if at_lz == 0:
+		_evac_t = -1.0
+		return
+	if at_lz >= alive:
+		end_match(true)
+		return
+	if _evac_t < 0.0:
+		_evac_t = EVAC_WAIT
+		_evac_msg_t = 0.0
+	_evac_t -= delta
+	_evac_msg_t -= delta
+	if _evac_msg_t <= 0.0:
+		_evac_msg_t = 10.0
+		_msg_all("Эвакуация через %d с — у вертолёта %d из %d" % [int(ceil(_evac_t)), at_lz, alive])
+	if _evac_t <= 0.0:
+		end_match(true)
+
+
+func end_match(success: bool) -> void:
+	if _ended:
+		return
+	_ended = true
+	if is_host():
+		_end.rpc(success)
+	_finish(success)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _end(success: bool) -> void:
+	_ended = true
+	_finish(success)
+
+
+func _finish(success: bool) -> void:
+	if Game.mission:
+		Game.mission.finished = true
+	if Game.main and not Game.main.ended:
+		Game.main.finish(success)
+
+
+## Живой товарищ (для возрождения рядом): позиция или Vector3.INF.
+func alive_mate_pos() -> Vector3:
+	for id in avatars:
+		var av: NetAvatar = avatars[id]
+		if is_instance_valid(av) and not av.dead and av._got:
+			if av.vehicle and is_instance_valid(av.vehicle):
+				return av.vehicle.exit_point()
+			var fwd := Vector3(-sin(av._yaw_to), 0, -cos(av._yaw_to))
+			return av._to - fwd * 1.3 + Vector3(0, 0.3, 0)
+	return Vector3.INF
+
+
+# ================================================================== урон игроку от хоста (удар машины)
+func damage_peer(id: int, dmg: float, from: Vector3) -> void:
+	if id == 1:
+		Game.player.take_damage(dmg, from)
+	elif in_match:
+		_damage.rpc_id(id, dmg, from)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _damage(dmg: float, from: Vector3) -> void:
+	if in_match and Game.player:
+		Game.player.take_damage(dmg, from)
+
+
+# ================================================================== машины
+func request_enter(v: Vehicle) -> void:
+	_c_enter.rpc_id(1, v.net_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_enter(vi: int) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	var ok := false
+	if in_match and vi < Game.vehicles.size():
+		var v: Vehicle = Game.vehicles[vi]
+		if v.is_free():
+			v.net_enter(id)
+			ok = true
+	_enter_ok.rpc_id(id, vi, ok)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _enter_ok(vi: int, ok: bool) -> void:
+	if not in_match or vi >= Game.vehicles.size() or Game.player == null:
+		return
+	var v: Vehicle = Game.vehicles[vi]
+	if ok:
+		v.net_busy = false
+		Game.player.enter_vehicle(v)
+	elif Game.hud:
+		Game.hud.show_message("Машина занята", 2.0)
+
+
+func local_exit(_v: Vehicle) -> void:
+	if is_client() and in_match:
+		_c_exit.rpc_id(1)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_exit() -> void:
+	_drop_vehicle_of(multiplayer.get_remote_sender_id())
+
+
+func _drop_vehicle_of(id: int) -> void:
+	for v in Game.vehicles:
+		if is_instance_valid(v) and v.net_driver == id:
+			v.net_leave()
+
+
+## Хост: машина загорелась (ev 0) / взорвалась (ev 1).
+func vehicle_event(v: Vehicle, ev: int) -> void:
+	if in_match:
+		_v_event.rpc(v.net_id, ev)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _v_event(vi: int, ev: int) -> void:
+	if not in_match or vi >= Game.vehicles.size():
+		return
+	var v: Vehicle = Game.vehicles[vi]
+	if ev == 1:
+		v.explode(false)
+	else:
+		v.net_burn()
