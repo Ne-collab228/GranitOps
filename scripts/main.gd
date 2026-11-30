@@ -13,6 +13,7 @@ var ended := false
 var map_id := 0
 var _built := false
 var _restarting := false
+var _queued_restart := -1
 
 
 func _ready() -> void:
@@ -408,6 +409,7 @@ func restart(autostart: bool) -> void:
 	if not is_inside_tree():
 		return  # сцена уже перезагружается (старый Main вне дерева) — новый Main сам пойдёт по Net.match_pending
 	if _restarting:
+		_queued_restart = 1 if autostart else 0  # выполнить сразу после текущего (последний запрос побеждает)
 		return
 	if autostart and Net.online and Net.in_match:
 		# сеть: «Заново» у хоста — новый матч для всех; у клиента — выход в меню (сессия закроется).
@@ -436,7 +438,11 @@ func _hard_restart(autostart: bool) -> void:
 ## Снять бой, не трогая карту: игрок, боты, машины, пули, гранаты, подсумки, эффекты, миссия, интерфейс, цели в уровне.
 func _soft_restart(autostart: bool) -> void:
 	_restarting = true
+	_queued_restart = -1
 	var t0 := Time.get_ticks_msec()
+	if Net.online and not autostart:
+		Net.leave()  # вернулись в меню (не старт матча) — сетевую сессию закрыть, как Menu._ready при перезагрузке
+	Net._mission_reset()
 	Game.playing = false
 	paused = false
 	ended = false
@@ -465,8 +471,11 @@ func _soft_restart(autostart: bool) -> void:
 	Game.fx.reset()
 	Game.ballistics.reset()
 	level.reset_objectives()
+	level.cover_claims.clear()
 	level.world_seed = 0
 	menu_cam.make_current()
+	cam_t = 0.0
+	_orbit(0.0)
 	freeze_3d(false)
 	menu.show_panel("")
 	await get_tree().process_frame
@@ -475,13 +484,16 @@ func _soft_restart(autostart: bool) -> void:
 	for id in Net.avatars.keys():
 		if not is_instance_valid(Net.avatars[id]) or not (Net.avatars[id] as Node).is_inside_tree():
 			Net.avatars.erase(id)
-	cam_t = 0.0
-	_orbit(0.0)
 	Sfx.set_map(map_id)
 	Sfx.loop("wind", true, -9.0)
 	Settings.apply()
 	Engine.max_fps = int(Settings.data.fps_cap)
 	_restarting = false
+	if _queued_restart >= 0:
+		var q := _queued_restart == 1
+		_queued_restart = -1
+		await restart(q)
+		return
 	if Net.match_pending and Net.online:
 		menu.set_loading("ожидание игроков")
 		menu.show_panel("loading")
@@ -800,6 +812,20 @@ func _rt_combat(sec: float) -> void:
 	p.t_fire = false
 
 
+## Остатки боя, которых после перезапуска быть не должно (пусто — порядок).
+func _rt_leftovers(menu_state: bool) -> String:
+	var out: Array = []
+	if not Net.grenades.is_empty():
+		out.append("Net.grenades")
+	if not level.cover_claims.is_empty():
+		out.append("cover_claims=%d" % level.cover_claims.size())
+	if menu_state and not Game.pickups.is_empty():  # в бое новая миссия сама могла получить подсумок
+		out.append("pickups")
+	if Mission.pending_timers != 0:
+		out.append("таймеры взрывов=%d" % Mission.pending_timers)
+	return ", ".join(out)
+
+
 func _restarttest() -> void:
 	var fails: Array = []
 	var base: Dictionary = {}
@@ -815,6 +841,9 @@ func _restarttest() -> void:
 		soft_ms.append(_last_restart_ms)
 		var st := _rt_stats()
 		_rt_print("цикл %d (%s)" % [cyc, "меню" if last else "в бой"], st)
+		var lo := _rt_leftovers(last)
+		if lo != "":
+			fails.append("остатки: %s (цикл %d)" % [lo, cyc])
 		if not level.objectives_pristine():
 			fails.append("цель миссии не вернулась в исходное состояние (цикл %d)" % cyc)
 		if st.orph > 0:

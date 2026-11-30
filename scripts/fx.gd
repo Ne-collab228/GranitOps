@@ -77,6 +77,7 @@ func reset() -> void:
 		kids[i].free()
 	for key in _pools:
 		for p in _pools[key][0]:
+			(p as CPUParticles3D).restart()
 			(p as CPUParticles3D).emitting = false
 	for d in _decals:
 		d.visible = false

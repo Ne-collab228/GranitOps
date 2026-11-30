@@ -1008,7 +1008,7 @@ func _grenade(pos: Vector3, vel: Vector3, owner_id: int, gid: int) -> void:
 
 
 func _spawn_grenade(pos: Vector3, vel: Vector3, owner_id: int, gid: int) -> void:
-	if Game.fx == null or owner_id == my_id():
+	if Game.mission == null or not Game.playing or owner_id == my_id():
 		return
 	var g := Grenade.new()
 	g.owner_peer = owner_id
@@ -1501,7 +1501,7 @@ func grenade_boom(gid: int, pos: Vector3, owner_id: int) -> void:
 func _g_boom(gid: int, pos: Vector3, owner_id: int) -> void:
 	if _defer(_g_boom.bind(gid, pos, owner_id)):
 		return
-	if not in_match or Game.fx == null:
+	if not in_match or Game.mission == null or not Game.playing:
 		return
 	var g: Variant = grenades.get(gid)
 	if g != null and is_instance_valid(g):

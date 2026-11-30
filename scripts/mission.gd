@@ -8,6 +8,8 @@ var hold_t := 0.0
 var hold_id := ""
 var _veh_target: Vehicle
 var finished := false
+## Отложенные взрывы, ещё не сработавшие (проверка --restarttest).
+static var pending_timers := 0
 
 
 func setup(level: Level) -> void:
@@ -298,7 +300,14 @@ func _explode(id: String, pos: Vector3) -> void:
 		fx.fire(pos + (f[0] as Vector3), float(f[1]))
 	for bl in extra.get("blasts", []):
 		var at: Vector3 = pos + (bl[1] as Vector3)
-		get_tree().create_timer(float(bl[0])).timeout.connect(func(): fx.explosion(at, 13.0, 300.0))
+		Mission.pending_timers += 1
+		var mis_id := get_instance_id()  # не сам узел: лямбда с удалённым владельцем не вызывалась бы вовсе
+		get_tree().create_timer(float(bl[0])).timeout.connect(func():
+			Mission.pending_timers -= 1
+			# после «в меню»/«заново» миссия уже другая — взрыв не должен попасть в новый бой
+			var mis: Object = instance_from_id(mis_id)
+			if mis != null and Game.mission == mis and (mis as Node).is_inside_tree():
+				fx.explosion(at, 13.0, 300.0))
 	var o := _obj(id)
 	o.done = true
 	Sfx.play("radio", -2.0)

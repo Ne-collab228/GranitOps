@@ -359,8 +359,12 @@ func _calm() -> void:
 	target_yaw = home_yaw
 
 
+func _exit_tree() -> void:
+	_release_cover()  # бот убран из мира (мягкий перезапуск) — укрытие свободно
+
+
 func _release_cover() -> void:
-	if cover_i >= 0:
+	if cover_i >= 0 and is_instance_valid(Game.level):
 		Game.level.cover_claims.erase(cover_i)
 		cover_i = -1
 	peeking = false
