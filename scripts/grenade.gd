@@ -3,6 +3,8 @@ extends RigidBody3D
 ## Осколочная граната с запалом.
 
 var fuse := 3.2
+## Сеть: кто бросил (peer id; 0 — одиночка). Своя граната ранит себя, граната товарища — нет (огонь по своим выкл.).
+var owner_peer := 0
 
 
 func _ready() -> void:
@@ -37,7 +39,7 @@ func _ready() -> void:
 func _physics_process(delta: float) -> void:
 	fuse -= delta
 	if fuse <= 0.0:
-		Game.fx.explosion(global_position, 10.0, 180.0)
+		Game.fx.explosion(global_position, 10.0, 180.0, owner_peer)
 		queue_free()
 
 

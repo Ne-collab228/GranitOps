@@ -60,6 +60,15 @@ var _crash_cool := 0.0
 var _air_t := 0.0
 var _air_vy := 0.0
 var _was_air := false
+## Сеть: номер в Game.vehicles (одинаковый у всех — расстановка по общему сиду).
+var net_id := -1
+## Сеть, клиент: машина-кукла — физики и ИИ нет, положение из снапшотов хоста (Net._s_veh).
+## Этап 2: водитель-клиент (ввод → хост), посадка через Net.request_enter.
+var net_puppet := false
+var _n_from := Transform3D()
+var _n_to := Transform3D()
+var _n_t := 1.0
+var _n_drive := false
 
 
 func setup(id: String, color_i: int, xf: Transform3D) -> void:
@@ -134,6 +143,12 @@ func _ready() -> void:
 		add_child(w)
 		wheels.append(w)
 	_park(true)
+	if Net.is_client():
+		net_puppet = true
+		freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+		freeze = true
+		_n_from = global_transform
+		_n_to = global_transform
 
 
 ## Отладка ИИ: одна строка состояния (для --vehtest).
@@ -143,7 +158,7 @@ func ai_debug() -> String:
 
 
 func is_free() -> bool:
-	return not dead and player == null and not ai
+	return not dead and player == null and not ai and not net_puppet
 
 
 func display_name() -> String:
@@ -256,8 +271,7 @@ func crash(dv: float, pos: Vector3) -> void:
 	if hp <= 0.0:
 		explode(false)
 	elif hp < hp_max * 0.3 and _burn_t <= 0.0:
-		_burn_t = 999.0
-		Game.fx.fire(global_transform * Vector3(0, model.body_aabb.end.y * 0.6, model.body_aabb.position.z * 0.6), 0.6)
+		_burn()
 
 
 ## Падение: скорость вертикального приземления колёсами (подвеска гасит часть).
@@ -289,6 +303,45 @@ func _crash_check(delta: float) -> void:
 			_was_air = true
 
 
+## Загорелась (меньше 30% корпуса). Хост сообщает клиентам.
+func _burn() -> void:
+	if _burn_t > 0.0:
+		return
+	_burn_t = 999.0
+	Game.fx.fire(global_transform * Vector3(0, model.body_aabb.end.y * 0.6, model.body_aabb.position.z * 0.6), 0.6)
+	if Net.is_host():
+		Net.vehicle_event(self, 0)
+
+
+func net_burn() -> void:
+	_burn()
+
+
+## Снапшот хоста (клиент): положение, скорость, флаги (бит 0 — едет с водителем, бит 1 — уничтожена).
+func net_apply(xf: Transform3D, spd: float, f: int) -> void:
+	if not net_puppet:
+		return
+	if xf.origin.distance_squared_to(global_position) > 100.0:
+		global_transform = xf
+		_n_from = xf
+		reset_physics_interpolation()
+	else:
+		_n_from = global_transform
+	_n_to = xf
+	_n_t = 0.0
+	speed = spd
+	_n_drive = f & 1 != 0
+	_set_lod(LOD_DIST if _n_drive else PARK_LOD_DIST)
+
+
+func _puppet_step(delta: float) -> void:
+	if _n_t < 1.0:
+		_n_t = minf(1.0, _n_t + delta / 0.07)
+		global_transform = _n_from.interpolate_with(_n_to, _n_t)
+	if _n_drive and not dead:
+		Sfx.engine(get_instance_id(), global_position, clampf(absf(speed) / float(def.vmax), 0.0, 1.0), 0.5, -4.0)
+
+
 func _physics_process(delta: float) -> void:
 	var t0_ := Time.get_ticks_usec()
 	_phys_step(delta)
@@ -296,6 +349,9 @@ func _physics_process(delta: float) -> void:
 
 
 func _phys_step(delta: float) -> void:
+	if net_puppet:
+		_puppet_step(delta)
+		return
 	if dead:
 		_burn_t -= delta
 		return
@@ -404,7 +460,7 @@ func _ram(_delta: float) -> void:
 
 # ------------------------------------------------------------------ повреждения
 func take_hit(dmg: float, pos: Vector3, from_player: bool) -> void:
-	if dead:
+	if dead or net_puppet:
 		return
 	hp -= dmg * 0.8
 	if from_player and ai:
@@ -412,12 +468,11 @@ func take_hit(dmg: float, pos: Vector3, from_player: bool) -> void:
 	if hp <= 0.0:
 		explode(from_player)
 	elif hp < hp_max * 0.3 and _burn_t <= 0.0:
-		_burn_t = 999.0
-		Game.fx.fire(global_transform * Vector3(0, model.body_aabb.end.y * 0.6, model.body_aabb.position.z * 0.6), 0.6)
+		_burn()
 
 
 func take_blast(dmg: float, from: Vector3) -> void:
-	if dead:
+	if dead or net_puppet:
 		return
 	if freeze and not ai and player == null:
 		_park(false)
@@ -430,6 +485,8 @@ func explode(by_player := true) -> void:
 		return
 	dead = true
 	hp = 0.0
+	if Net.is_host():
+		Net.vehicle_event(self, 1)
 	var c := global_transform * Vector3(0, model.body_aabb.end.y * 0.5, 0)
 	var p := player
 	if p != null:

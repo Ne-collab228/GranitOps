@@ -22,6 +22,8 @@ const MAPS := [
 ]
 
 var rng := RandomNumberGenerator.new()
+## Сеть: сид мира от хоста (расстановка машин; 0 — случайно/одиночка). Задаёт main.start_mission.
+var world_seed := 0
 var noise_a := FastNoiseLite.new()
 var noise_b := FastNoiseLite.new()
 var pads: Array = []
@@ -2394,7 +2396,9 @@ var vehicle_patrols: Array = []
 
 func spawn_vehicles(parent: Node) -> void:
 	var r := RandomNumberGenerator.new()
-	if Game.test_mode():
+	if world_seed != 0:
+		r.seed = world_seed + 7  # сеть: сид хоста — у всех одинаковая расстановка (номера машин Vehicle.net_id совпадают)
+	elif Game.test_mode():
 		r.seed = 4242
 	else:
 		r.randomize()
@@ -2433,6 +2437,8 @@ func spawn_vehicles(parent: Node) -> void:
 		var crew: Array = []
 		for c in int(pt[1]):
 			crew.append({"pos": Vector3.ZERO, "yaw": 0.0, "kind": 1 if c == 0 and r.randf() < 0.5 else 0, "route": PackedVector3Array(), "hold": false})
+		if Net.is_client():
+			continue  # клиент: машина-кукла, экипаж высадит хост (Net.enemy_spawned)
 		v.start_ai(path, crew, start + 1)
 
 
@@ -2468,6 +2474,7 @@ func _place_vehicle(parent: Node, id: String, color: int, x: float, z: float, ya
 			continue
 		var v := Vehicle.new()
 		v.setup(id, color, xf)
+		v.net_id = Game.vehicles.size()
 		parent.add_child(v)
 		Game.vehicles.append(v)
 		return v

@@ -31,6 +31,7 @@ func _ready() -> void:
 	Game.hud = null
 	Game.mission = null
 	Game.pickups.clear()
+	Game.targets.clear()
 	var args := OS.get_cmdline_user_args()
 	var map_id := int(Settings.data.map)
 	# --map=N действует только при первом запуске: выбор в меню (перезагрузка сцены) его перекрывает
@@ -97,7 +98,11 @@ func _ready() -> void:
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 		Settings.data.fps_cap = 0
 		Engine.max_fps = 0
-	if Game.autostart or "--play" in args or "--test" in args or "--touchtest" in args or Game.test_mode() or "--leaktest" in args or "--vehtest" in args or "--roadcheck" in args:
+	if Net.match_pending and Net.online:
+		# сетевой матч (Net.start_match → перезагрузка сцены): ждём всех, общий мир от хоста
+		Game.autostart = false
+		_net_start()
+	elif Game.autostart or "--play" in args or "--test" in args or "--touchtest" in args or Game.test_mode() or "--leaktest" in args or "--vehtest" in args or "--roadcheck" in args:
 		Game.autostart = false
 		start_mission()
 		if "--test" in args:
@@ -215,35 +220,88 @@ func _process(delta: float) -> void:
 
 
 ## Создать противника по описанию (как в Level.enemy_spawns) — и при старте, и при высадке из машины.
+## Сеть: у клиента — кукла (без ИИ); хост во время матча сообщает клиентам о новом (высадка экипажа).
 func spawn_enemy(sp: Dictionary) -> Enemy:
 	var e := Enemy.new()
+	e.puppet = Net.is_client()
 	e.setup(sp)
 	world.add_child(e)
 	Game.enemies.append(e)
+	if Net.in_match and Net.is_host():
+		Net.enemy_spawned(e)
 	return e
 
 
-func start_mission() -> void:
+## Сеть, клиент: противник, появившийся у хоста посреди боя (порядок совпадает с Game.enemies хоста).
+func spawn_puppet(kind: int, pos: Vector3, yaw: float) -> Enemy:
+	return spawn_enemy({"kind": kind, "pos": pos, "yaw": yaw, "route": PackedVector3Array(), "hold": false})
+
+
+## Сеть: хост ждёт загрузки карты у всех и рассылает мир (сид, точка появления), клиент ждёт мир.
+func _net_start() -> void:
+	var w: Dictionary = {}
+	if Net.is_host():
+		await Net.host_wait_loaded()
+		if not Net.online:
+			return
+		var sp: Array = level.random_spawn() if not Game.test_mode() else [level.spawn_point, 0.0]
+		w = {"seed": randi() % 2000000000 + 1, "spawn": sp[0], "yaw": float(sp[1]), "fixed": Game.test_mode()}
+		Net.send_world(w)
+	else:
+		Net.client_loaded()
+		var t := 0.0
+		while Net.world.is_empty():
+			await get_tree().process_frame
+			t += get_process_delta_time()
+			if not Net.online or not Net.match_pending:
+				return  # отвал хоста: лобби само покажет сообщение и вернёт в меню
+			if t > 150.0:
+				Net.leave()
+				restart(false)
+				return
+		w = Net.world
+	start_mission(w)
+	Net.begin()
+	if _soak_arg() > 0:
+		_soak()  # проверка сети: бессмертный боец сам ходит и стреляет (-- --netjoin=IP --soak=N)
+
+
+## world — сеть: {seed, spawn, yaw} от хоста (общая расстановка ботов/машин и точка появления отряда); пусто — одиночка.
+func start_mission(world_info := {}) -> void:
 	Blackbox.event("старт миссии")
 	Blackbox.note(Settings.summary())
 	freeze_3d(false)
 	Game.reset_stats()
 	ended = false
 	var p := Player.new()
-	var spawn: Array = level.random_spawn() if not Game.test_mode() else [level.spawn_point, 0.0]
+	var spawn: Array = []
+	var seed_ := int(world_info.get("seed", 0))
+	var r := RandomNumberGenerator.new()
+	if seed_ != 0:
+		r.seed = seed_
+		var sp_pos: Vector3 = world_info.spawn
+		var sp_yaw := float(world_info.yaw)
+		spawn = [_squad_pos(sp_pos, sp_yaw, Net.index_of(Net.my_id())), sp_yaw]
+	else:
+		r.randomize()
+		spawn = level.random_spawn() if not Game.test_mode() else [level.spawn_point, 0.0]
+	level.world_seed = seed_
 	p.position = spawn[0]
 	p.yaw = spawn[1]
 	world.add_child(p)
 	Game.player = p
+	Game.targets = [p]
+	var fixed := bool(world_info.get("fixed", Game.test_mode()))
 	for sp0 in level.enemy_spawns:
 		var sp: Dictionary = (sp0 as Dictionary).duplicate()
 		var route: PackedVector3Array = sp.route
-		if not Game.test_mode():
+		if not fixed:
 			# каждый раз немного другая расстановка: часть постовых отсутствует, патрули начинают с разных точек
-			if not bool(sp.hold) and int(sp.kind) != 2 and route.size() < 2 and randf() < 0.15:
+			# (ГСЧ с сидом хоста в сети — у всех одинаково, номера ботов совпадают)
+			if not bool(sp.hold) and int(sp.kind) != 2 and route.size() < 2 and r.randf() < 0.15:
 				continue
 			if route.size() > 1:
-				sp.pos = route[randi() % route.size()] + Vector3(0, 0.05, 0)
+				sp.pos = route[r.randi() % route.size()] + Vector3(0, 0.05, 0)
 		spawn_enemy(sp)
 	level.spawn_vehicles(world)
 	var m := Mission.new()
@@ -260,6 +318,17 @@ func start_mission() -> void:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	hud.show_message("Операция началась. Цели отмечены на компасе", 5.0)
 	Sfx.play("radio", -4.0)
+
+
+## Место бойца отряда: строем в шеренгу поперёк взгляда (0 — в точке, 1 — справа, 2 — слева, 3 — правее).
+func _squad_pos(base: Vector3, yaw: float, idx: int) -> Vector3:
+	if idx <= 0:
+		return base
+	var right := Vector3(cos(yaw), 0.0, -sin(yaw))
+	var k := float((idx + 1) / 2) * (1.0 if idx % 2 == 1 else -1.0)
+	var pos := base + right * 1.7 * k
+	pos.y = base.y + level.ground(pos.x, pos.z) - level.ground(base.x, base.z)
+	return pos
 
 
 func toggle_pause() -> void:
@@ -313,6 +382,15 @@ func _back() -> void:
 
 
 func restart(autostart: bool) -> void:
+	if not is_inside_tree():
+		return  # сцена уже перезагружается (старый Main вне дерева) — новый Main сам пойдёт по Net.match_pending
+	if autostart and Net.online and Net.in_match:
+		# сеть: «Заново» у хоста — новый матч для всех; у клиента — выход в меню (сессия закроется).
+		# (Net._match сам перезагружает сцену при in_match = false — сюда не попадает)
+		if Net.is_host():
+			Net.start_match(int(Settings.data.map))
+			return
+		autostart = false
 	Game.autostart = autostart
 	Game.playing = false
 	Sfx.stop_all()
@@ -324,6 +402,12 @@ func restart(autostart: bool) -> void:
 
 func on_player_dead() -> void:
 	Blackbox.event("смерть")
+	if Net.in_match:
+		# кооператив: бой идёт дальше, конец — когда погибли все (решает хост, Net._host_rules)
+		# этап 2: возрождение у живого товарища (Net.alive_mate_pos)
+		if hud:
+			hud.show_message("Вы погибли. Бой продолжают товарищи", 6.0)
+		return
 	ended = true
 	await get_tree().create_timer(2.2).timeout
 	finish(false)
@@ -644,6 +728,10 @@ func freeze_3d(on: bool) -> void:
 		if _still_layer:
 			_still_layer.visible = false
 		Engine.max_fps = int(Settings.data.fps_cap)
+		return
+	if DisplayServer.get_name() == "headless":
+		# без окна frame_post_draw не приходит — снимок кадра ждал бы вечно (сетевые проверки, --nethost/--netjoin)
+		vp.disable_3d = true
 		return
 	if _still_layer == null:
 		_still_layer = CanvasLayer.new()
