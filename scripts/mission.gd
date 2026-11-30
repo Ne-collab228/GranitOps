@@ -21,9 +21,27 @@ var _hint_t := 0.0
 
 
 ## С убитого противника выпадает подсумок с патронами (подбирается автоматически).
+## Сеть: решает хост (бросок кубика, место, номер pid), клиентам шлёт Net.pickup_drop; у клиента куклы подсумок не роняют.
 func drop_ammo(pos: Vector3) -> void:
+	if Net.is_client():
+		return
 	if randf() > (0.9 if Game.difficulty() == 0 else 0.7):
 		return
+	var at := pos + Vector3(randf_range(-0.5, 0.5), 0.12, randf_range(-0.5, 0.5))
+	var yaw := randf() * TAU
+	var pid := 0
+	if Net.in_match:
+		_pid_next += 1
+		pid = _pid_next
+		Net.pickup_drop(pid, at, yaw)
+	make_pickup(at, yaw, pid)
+
+
+var _pid_next := 0
+
+
+## Узел подсумка (общий для одиночки, хоста и клиента). pid — сетевой номер (0 — одиночка).
+func make_pickup(at: Vector3, yaw: float, pid := 0) -> void:
 	var n := Node3D.new()
 	var mi := MeshInstance3D.new()
 	mi.mesh = _pick_mesh
@@ -35,22 +53,55 @@ func drop_ammo(pos: Vector3) -> void:
 	strip.mesh = sb
 	strip.material_override = Mats.emissive(Color(1.0, 0.8, 0.2), 1.5)
 	n.add_child(strip)
-	n.position = pos + Vector3(randf_range(-0.5, 0.5), 0.12, randf_range(-0.5, 0.5))
-	n.rotation.y = randf() * TAU
+	n.position = at
+	n.rotation.y = yaw
+	n.set_meta("pid", pid)
 	add_child(n)
 	Game.pickups.append(n)
 
 
+## Применить подобранное: патроны (+ иногда граната). Хост решает про гранату и шлёт результат клиенту.
+func apply_pickup(p: Player, gren: bool) -> void:
+	p.weapons.add_ammo(1.0)
+	var extra := ""
+	if gren and p.weapons.grenades < 4:
+		p.weapons.grenades += 1
+		extra = " и граната"
+	Sfx.play("mag_in", -5.0)
+	Game.hud.show_message("Подобраны патроны" + extra, 2.0)
+
+
+## Хост: убрать подсумок pid (кто-то подобрал). true — он ещё лежал.
+func take_pickup(pid: int) -> bool:
+	for n in Game.pickups:
+		if is_instance_valid(n) and int(n.get_meta("pid", 0)) == pid and not n.is_queued_for_deletion():
+			n.queue_free()
+			Game.pickups = Game.pickups.filter(func(m): return is_instance_valid(m) and not m.is_queued_for_deletion())
+			return true
+	return false
+
+
 func _pickups(p: Player) -> void:
+	var net := Net.in_match
 	for n in Game.pickups:
 		if is_instance_valid(n) and (n as Node3D).global_position.distance_to(p.global_position) < 1.8:
-			p.weapons.add_ammo(1.0)
-			var extra := ""
-			if randf() < 0.2 and p.weapons.grenades < 4:
-				p.weapons.grenades += 1
-				extra = " и граната"
-			Sfx.play("mag_in", -5.0)
-			Game.hud.show_message("Подобраны патроны" + extra, 2.0)
+			var pid := int(n.get_meta("pid", 0))
+			if net and pid != 0:
+				if Net.is_client():
+					# хост подтверждает: подсумок один, подбирает первый; до ответа не спамим запросом
+					var t: float = float(n.get_meta("req_t", -10.0))
+					var now := Time.get_ticks_msec() / 1000.0
+					if now - t > 1.0:
+						n.set_meta("req_t", now)
+						Net.request_pickup(pid)
+					continue
+				if not take_pickup(pid):
+					continue
+				var g := randf() < 0.2
+				Net.pickup_gone(pid, 1, false)
+				apply_pickup(p, g)
+				continue
+			apply_pickup(p, randf() < 0.2)
 			n.queue_free()
 	Game.pickups = Game.pickups.filter(func(n): return is_instance_valid(n) and not n.is_queued_for_deletion())
 
