@@ -44,6 +44,8 @@ var on_screen := true
 ## Дальний солдат рисуется общим MultiMesh (FarCrowd): свой меш скрыт, поза не считается.
 var crowd := false
 var _posed := false
+var _set_done := false   # поза стоящего солдата выставлена и не меняется (см. _pose)
+var _set_crouch := -1.0
 var shadow_on := true
 var _lod_mis: Array[MeshInstance3D] = []
 
@@ -372,7 +374,11 @@ func _think_combat(dt: float) -> void:
 				Game.pushers.erase(self)
 				_go(last_known + Vector3(randf_range(-12, 12), 0, randf_range(-12, 12)), 2.6)
 			elif cover_i < 0:
-				_pick_cover()
+				# ждущий без укрытия раньше искал его каждые 0.18 с (до 20 лучей за раз) — теперь раз в 2–4.5 с
+				cover_try_t -= dt
+				if cover_try_t <= 0.0:
+					cover_try_t = randf_range(2.0, 4.5)
+					_pick_cover()
 		if lost_time > 30.0:
 			_calm()
 			return
@@ -397,7 +403,7 @@ func _pick_cover() -> void:
 	var best := -1
 	var best_score := -1e9
 	var checked := 0
-	for i in pts.size():
+	for i in Game.level.cover_near(global_position, 16.0):
 		var c := pts[i]
 		var d := c.distance_to(global_position)
 		if d > 16.0 or absf(c.y - global_position.y) > 2.0 or Game.level.cover_claims.has(i):
@@ -853,6 +859,15 @@ func set_crowd(on: bool) -> void:
 func _pose(delta: float, limp := 0.0) -> void:
 	_posed = true
 	var sp := Vector2(velocity.x, velocity.z).length()
+	# Стоящий солдат без изменений (постовые — большинство): поза уже выставлена, не трогаем кости —
+	# каждая запись кости заставляет движок пересчитать весь скелет и заново отправить скин.
+	var want_r := 1.0 if state == St.COMBAT else (0.4 if state == St.INVESTIGATE else 0.0)
+	var settled := limp == 0.0 and delta > 0.0 and sp < 0.02 and flinch <= 0.0 and recoil_s <= 0.0 \
+		and absf(crouch - _set_crouch) < 0.002 and absf(aim_pitch_s - aim_pitch) < 0.003 and absf(ready_s - want_r) < 0.003
+	if settled and _set_done:
+		return
+	_set_done = settled
+	_set_crouch = crouch
 	var mv := clampf(sp / 0.6, 0.0, 1.0) * (1.0 - limp)
 	var prev_c := cos(gait)
 	var freq := 3.5 + sp * 2.1

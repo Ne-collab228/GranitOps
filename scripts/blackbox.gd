@@ -48,6 +48,9 @@ class BoxLogger extends Logger:
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	# метки этапов кадра для Prof (первый и последний узел в очередях обработки)
+	add_child(Prof.Mark.new(false))
+	add_child(Prof.Mark.new(true))
 	_start_ms = Time.get_ticks_msec()
 	if FileAccess.file_exists(PATH):
 		var old := FileAccess.get_file_as_string(PATH).strip_edges()
@@ -285,9 +288,7 @@ func _bb_tick(delta: float) -> void:
 	if Prof.verbose or not _skip_log:
 		prof = " | " + Prof.report()
 		if Prof.verbose:
-			print("PROF fps=%d кадр=%.1f физ=%.1f %s" % [Engine.get_frames_per_second(),
-				Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0,
-				Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0, prof])
+			print("PROF fps=%d%s" % [Engine.get_frames_per_second(), prof])
 	var aa := "FXAA" if Settings.fxaa_on() else "нет"
 	if get_viewport().msaa_3d != Viewport.MSAA_DISABLED:
 		aa = "MSAA%d" % (2 << (get_viewport().msaa_3d - 1))

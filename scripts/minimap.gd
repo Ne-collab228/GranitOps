@@ -53,7 +53,7 @@ static func label_of(g: Dictionary) -> String:
 func _draw() -> void:
 	var t0_ := Time.get_ticks_usec()
 	_draw_body()
-	Prof.add(Prof.TOUCH, Time.get_ticks_usec() - t0_)
+	Prof.add(Prof.MINI, Time.get_ticks_usec() - t0_)
 
 
 func _draw_body() -> void:

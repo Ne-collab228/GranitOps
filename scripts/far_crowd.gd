@@ -92,6 +92,10 @@ func _process(_delta: float) -> void:
 
 
 func _tick(_delta: float) -> void:
+	# раз в 2 кадра: дальше 60 м смещение солдата за кадр — меньше пикселя, а проход по всем ~125 ботам
+	# (обращения к полям чужих объектов) заметен на слабом процессоре; запас отсечения по кадру увеличен
+	if Engine.get_process_frames() % 2 != 0:
+		return
 	var cam := get_viewport().get_camera_3d()
 	var lists: Array = [[], [], []]
 	var thr := 1.0e9
@@ -140,6 +144,6 @@ func _tick(_delta: float) -> void:
 
 static func _in_view(planes: Array[Plane], p: Vector3) -> bool:
 	for pl in planes:
-		if pl.distance_to(p) > 1.2:
+		if pl.distance_to(p) > 6.0:
 			return false
 	return true

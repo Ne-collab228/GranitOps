@@ -158,6 +158,10 @@ func set_renderer(mode: String) -> void:
 	save()
 
 
+## -- --phys30: физика 30 Гц как на телефоне (замер процессора на ПК: --headless --fixed-fps 30)
+var _phys30 := "--phys30" in OS.get_cmdline_user_args()
+
+
 func apply() -> void:
 	var vp := get_viewport()
 	if vp == null:
@@ -186,7 +190,7 @@ func apply() -> void:
 	# пока 3D заморожено (меню/пауза) — свой предел 30 кадров
 	Engine.max_fps = 30 if vp.disable_3d else int(data.fps_cap)
 	# при 30 кадрах физика 60 Гц считала бы по два шага на кадр; враги интерполируются, игрок двигается в _process
-	Engine.physics_ticks_per_second = 30 if (is_mobile and int(data.fps_cap) > 0 and int(data.fps_cap) <= 30) else 60
+	Engine.physics_ticks_per_second = 30 if (is_mobile and int(data.fps_cap) > 0 and int(data.fps_cap) <= 30) or _phys30 else 60
 	AudioServer.set_bus_volume_db(0, linear_to_db(maxf(0.0001, data.volume)))
 	changed.emit()
 

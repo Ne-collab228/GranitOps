@@ -229,8 +229,13 @@ static func mesh(kind := 0, lod := 0) -> ArrayMesh:
 	arrays[Mesh.ARRAY_BONES] = _bones
 	arrays[Mesh.ARRAY_WEIGHTS] = _w
 	arrays[Mesh.ARRAY_INDEX] = _idx
-	var m := ArrayMesh.new()
-	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	# Уровни детализации (meshoptimizer, как у пропсов): движок сам берёт упрощённый уровень по экранной ошибке
+	# (mesh_lod_threshold: на «Низком» 6 px) — солдат в 20–60 м стоил 2–2.5 тыс. треугольников (журнал 2.0:
+	# 30 тыс. в виде на деревню). Скин (кости/веса) ImporterMesh сохраняет.
+	var im := ImporterMesh.new()
+	im.add_surface(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	im.generate_lods(25.0, 60.0, [])
+	var m := im.get_mesh()
 	_meshes[key] = m
 	return m
 

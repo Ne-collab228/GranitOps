@@ -13,8 +13,19 @@ func _init() -> void:
 	var n := int(a[1])
 	var q := 0.025  # шаг сетки _nav_clean (Level), вершины уже на ней
 	var edges := {}
+	var meshes: Array = []  # [номер куска, сетка]; куски разрезаны на регионы <i>_<k>.res (Level.NAV_SPLIT)
 	for i in n:
-		var nm: NavigationMesh = load("res://assets/nav/%s/%d.res" % [key, i])
+		var whole := "res://assets/nav/%s/%d.res" % [key, i]
+		if ResourceLoader.exists(whole):
+			meshes.append([i, load(whole)])
+			continue
+		for k in 64:
+			var part := "res://assets/nav/%s/%d_%d.res" % [key, i, k]
+			if ResourceLoader.exists(part):
+				meshes.append([i, load(part)])
+	for it in meshes:
+		var i: int = it[0]
+		var nm: NavigationMesh = it[1]
 		var v := nm.vertices
 		for p in nm.get_polygon_count():
 			var poly := nm.get_polygon(p)
@@ -39,5 +50,5 @@ func _init() -> void:
 			bad += 1
 			if bad < 12:
 				print(l.size(), " ", l.map(func(e): return "t%d p%d" % [e[0], e[1]]), " ", l[0][2], l[0][3])
-	print("рёбер >2 использований: ", bad)
+	print("сеток: ", meshes.size(), ", рёбер >2 использований: ", bad)
 	quit()

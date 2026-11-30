@@ -75,6 +75,13 @@ func _physics_process(delta: float) -> void:
 	Prof.add(Prof.BAL, Time.get_ticks_usec() - t0_)
 
 
+## Живые враги и точки «у головы» на этот физический кадр — для проверки свиста пуль игрока
+## (раньше на каждую пулю каждый шаг — проход по всем ~125 ботам с обращениями к их полям).
+var _ne: Array[Enemy] = []
+var _np := PackedVector3Array()
+var _np_frame := -1
+
+
 func _step_all(delta: float) -> void:
 	var i := bullets.size() - 1
 	while i >= 0:
@@ -146,12 +153,25 @@ func _near_miss(b: Bullet, a: Vector3, c: Vector3) -> void:
 	if b.whizzed:
 		return
 	if b.from_player:
-		for e in Game.enemies:
-			if is_instance_valid(e) and e.alive():
-				var p: Vector3 = e.global_position + Vector3(0, 1.2, 0)
-				var q := Geometry3D.get_closest_point_to_segment(p, a, c)
-				if q.distance_to(p) < 2.2 and q != a and q != c:
-					e.suppressed(b.origin)
+		var f := Engine.get_physics_frames()
+		if f != _np_frame:
+			_np_frame = f
+			_ne.clear()
+			_np.clear()
+			for e in Game.enemies:
+				if is_instance_valid(e) and e.alive():
+					_ne.append(e)
+					_np.append(e.global_position + Vector3(0, 1.2, 0))
+		var mid := (a + c) * 0.5
+		var rr := a.distance_to(c) * 0.5 + 2.2
+		rr *= rr
+		for k in _np.size():
+			var p := _np[k]
+			if p.distance_squared_to(mid) > rr:
+				continue
+			var q := Geometry3D.get_closest_point_to_segment(p, a, c)
+			if q.distance_to(p) < 2.2 and q != a and q != c and is_instance_valid(_ne[k]) and _ne[k].alive():
+				_ne[k].suppressed(b.origin)
 	elif Game.player and not Game.player.dead:
 		var head: Vector3 = Game.player.aim_point()
 		var q2 := Geometry3D.get_closest_point_to_segment(head, a, c)

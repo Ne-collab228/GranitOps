@@ -337,6 +337,10 @@ func _frames(n: int) -> void:
 
 func _shot(shot_name: String) -> void:
 	await RenderingServer.frame_post_draw
+	# -- --shottag=X: имена test_X_<снимок>.png (несколько прогонов параллельно не затирают друг друга)
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--shottag="):
+			shot_name = a.substr(10) + "_" + shot_name
 	get_viewport().get_texture().get_image().save_png("user://test_%s.png" % shot_name)
 
 
@@ -564,18 +568,25 @@ func _soak_log(tag: String) -> void:
 
 func _soak() -> void:
 	var limit := _soak_arg() * 1000
+	# --det (замер процессора: --headless --fixed-fps 30): время — игровое (по кадрам), расстановка и ГСЧ фиксированы
+	var det := "--det" in OS.get_cmdline_user_args()
+	if det:
+		seed(1234)
+		limit = Time.get_ticks_msec() + limit
 	var p: Player = Game.player
 	var log_t := 0
 	var hop_t := 0
 	var idx := 0
 	var f := 0
-	while Time.get_ticks_msec() < limit:
+	while (Time.get_ticks_msec() if not det else limit - _soak_arg() * 1000 + int(f * 1000.0 / 30.0)) < limit:
 		await get_tree().process_frame
 		if not is_instance_valid(p) or Game.player != p:
 			return
 		f += 1
 		p.hp = 100000.0
 		var now := Time.get_ticks_msec()
+		if det:
+			now = limit - _soak_arg() * 1000 + int(f * 1000.0 / 30.0)
 		if now - log_t > 5000:
 			log_t = now
 			_soak_log("run")

@@ -29,6 +29,38 @@ var roads: Array = []
 var hgrid := PackedFloat32Array()
 var tdata: TerrainData
 var cover_points := PackedVector3Array()
+## Сетка точек укрытия (клетка COVER_CELL м → индексы): Enemy._pick_cover перебирал все точки карты
+## (тысячи) на каждый выбор укрытия — ~0.5 мс на ПК, несколько мс на телефоне.
+const COVER_CELL := 16.0
+var _cover_grid := {}
+var _cover_grid_n := -1
+
+
+## Индексы точек укрытия в квадрате ±r вокруг pos, по возрастанию (как при полном переборе).
+func cover_near(pos: Vector3, r: float) -> PackedInt32Array:
+	if _cover_grid_n != cover_points.size():
+		_cover_grid_n = cover_points.size()
+		_cover_grid.clear()
+		for i in cover_points.size():
+			var c := cover_points[i]
+			var k := Vector2i(floori(c.x / COVER_CELL), floori(c.z / COVER_CELL))
+			if not _cover_grid.has(k):
+				_cover_grid[k] = PackedInt32Array()
+			var arr: PackedInt32Array = _cover_grid[k]
+			arr.append(i)
+			_cover_grid[k] = arr
+	var out := PackedInt32Array()
+	var x0 := floori((pos.x - r) / COVER_CELL)
+	var x1 := floori((pos.x + r) / COVER_CELL)
+	var z0 := floori((pos.z - r) / COVER_CELL)
+	var z1 := floori((pos.z + r) / COVER_CELL)
+	for cz in range(z0, z1 + 1):
+		for cx in range(x0, x1 + 1):
+			var k := Vector2i(cx, cz)
+			if _cover_grid.has(k):
+				out.append_array(_cover_grid[k])
+	out.sort()
+	return out
 ## Опорные точки укрытий в поле: (x, z, радиус) — растительность и камни их обходят.
 var _cover_spots: Array[Vector3] = []
 var field_cover_count := 0
@@ -319,6 +351,123 @@ func _build_terrain(force := false) -> void:
 	_instance_terrain()
 
 
+# ------------------------------------------------------------------ рельеф: дробление вблизи на «Низком»/«Среднем»
+## Куски рельефа большие (315 м, ~22 тыс. треугольников), а LOD выбирается по расстоянию до центра куска,
+## поэтому подробная сетка рисовалась до ~480 м от игрока (журнал 2.0: 60–100 тыс. треугольников рельефа
+## в кадре). На «Низком»/«Среднем» кусок вблизи (ближе lod_dist, пока его дальний меш скрыт) рисуется
+## четвертинками (visibility_parent = дальний меш куска): четвертинка ближе SUB_LOD м — полная сетка, дальше —
+## с шагом far_step. Цена: +4–8 вызовов отрисовки, меньше 60–70% треугольников рельефа вблизи.
+## Меши четвертинок строятся из сетки ближнего меша при первом включении (не в кэше рельефа).
+const SUB_K := 2
+var _tnear: Array[MeshInstance3D] = []
+var _tfar: Array[MeshInstance3D] = []
+var _tsub: Array[MeshInstance3D] = []
+
+
+func _terrain_split(on: bool) -> void:
+	if on and _tsub.is_empty() and not _tnear.is_empty():
+		_build_terrain_subs()
+	for mi in _tnear:
+		mi.visible = not on
+	for mi in _tsub:
+		mi.visible = on
+
+
+func _build_terrain_subs() -> void:
+	var cw := chunk + 1
+	var sub := int(ceil(float(chunk) / SUB_K))
+	# дальность полной сетки четвертинки: стоя на ней, она всегда подробная (полудиагональ + запас)
+	var sub_lod := sub * cell * 0.7071 + 12.0
+	for i in _tnear.size():
+		var arr := (_tnear[i].mesh as ArrayMesh).surface_get_arrays(0)
+		var gv: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		var gn: PackedVector3Array = arr[Mesh.ARRAY_NORMAL]
+		var gc: PackedColorArray = arr[Mesh.ARRAY_COLOR]
+		var parent := _tfar[i]
+		for sz in SUB_K:
+			for sx in SUB_K:
+				var x0 := sx * sub
+				var z0 := sz * sub
+				var x1 := mini(chunk, x0 + sub)
+				var z1 := mini(chunk, z0 + sub)
+				if x1 <= x0 or z1 <= z0:
+					continue
+				for lod in 2:
+					var mi := MeshInstance3D.new()
+					mi.mesh = _grid_mesh(gv, gn, gc, cw, x0, x1, z0, z1, 1 if lod == 0 else far_step())
+					mi.material_override = terrain_mat
+					mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+					mi.name = "terrain_sub_%d_%d_%d" % [i, sz * SUB_K + sx, lod]
+					if lod == 0:
+						mi.visibility_range_end = sub_lod
+						mi.visibility_range_end_margin = 8.0
+					else:
+						mi.visibility_range_begin = sub_lod
+						mi.visibility_range_begin_margin = 8.0
+					add_child(mi)
+					mi.visibility_parent = mi.get_path_to(parent)
+					_tsub.append(mi)
+
+
+## Часть сетки ближнего меша куска (узлы x0..x1, z0..z1 из cw×cw) с шагом step и «юбкой» по краю.
+func _grid_mesh(gv: PackedVector3Array, gn: PackedVector3Array, gc: PackedColorArray, cw: int, x0: int, x1: int, z0: int, z1: int, step: int) -> ArrayMesh:
+	var xs := PackedInt32Array()
+	var zs := PackedInt32Array()
+	for x in range(x0, x1, step):
+		xs.append(x)
+	xs.append(x1)
+	for z in range(z0, z1, step):
+		zs.append(z)
+	zs.append(z1)
+	var nx := xs.size()
+	var nz := zs.size()
+	var verts := PackedVector3Array()
+	var nrm := PackedVector3Array()
+	var col := PackedColorArray()
+	var idx := PackedInt32Array()
+	for jz in nz:
+		for jx in nx:
+			var gi := zs[jz] * cw + xs[jx]
+			verts.append(gv[gi])
+			nrm.append(gn[gi])
+			col.append(gc[gi])
+	for jz in nz - 1:
+		for jx in nx - 1:
+			var i00 := jz * nx + jx
+			var i10 := i00 + 1
+			var i01 := i00 + nx
+			var i11 := i01 + 1
+			idx.append_array([i00, i10, i11, i00, i11, i01])
+	# юбка (как в _chunk_mesh): закрывает щели между частями разной детализации
+	var border: Array = []
+	for j in nx - 1:
+		border.append([j, j + 1])
+		border.append([(nz - 1) * nx + j, (nz - 1) * nx + j + 1])
+	for j in nz - 1:
+		border.append([j * nx, (j + 1) * nx])
+		border.append([j * nx + nx - 1, (j + 1) * nx + nx - 1])
+	for e in border:
+		var a: int = e[0]
+		var b: int = e[1]
+		var base := verts.size()
+		verts.append(verts[a] - Vector3(0, 4.0, 0))
+		verts.append(verts[b] - Vector3(0, 4.0, 0))
+		nrm.append(nrm[a])
+		nrm.append(nrm[b])
+		col.append(col[a])
+		col.append(col[b])
+		idx.append_array([a, b, base + 1, a, base + 1, base, a, base + 1, b, a, base, base + 1])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = nrm
+	arrays[Mesh.ARRAY_COLOR] = col
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
 ## Шаг ячеек дальнего LOD: 2 для чётного куска, иначе 3.
 func far_step() -> int:
 	return 2 if chunk % 2 == 0 else 3
@@ -350,10 +499,17 @@ func _instance_terrain() -> void:
 	body.collision_mask = 0
 	body.set_meta("surf", "dirt")
 	add_child(body)
+	_tnear.clear()
+	_tfar.clear()
+	_tsub.clear()
 	for i in tdata.meshes.size():
 		for lod in 2:
 			var mi := MeshInstance3D.new()
 			mi.mesh = tdata.meshes[i] if lod == 0 else tdata.meshes_far[i]
+			if lod == 0:
+				_tnear.append(mi)
+			else:
+				_tfar.append(mi)
 			mi.material_override = terrain_mat
 			mi.name = "terrain_%d_%d" % [i, lod]
 			# тень от рельефа почти не видна (тени только вблизи), а проход теней стоит дорого
@@ -737,6 +893,7 @@ func apply_quality() -> void:
 	env.ssao_enabled = bool(d.ssao) and Settings.is_rd
 	env.ssao_radius = 1.2
 	env.ssao_intensity = 1.6
+	_terrain_split(int(d.quality) < 2)
 	if terrain_mat:
 		terrain_mat.set_shader_parameter("use_normal", 1.0 if d.normal_maps else 0.0)
 		terrain_mat.set_shader_parameter("use_far", 1.0 if int(d.quality) >= 1 else 0.0)
