@@ -76,6 +76,9 @@ godot --headless --path . --import              # первый запуск в �
 sh tools/check.sh          # компиляция скриптов; код 1 и список ошибок при SCRIPT ERROR/Parse Error — запускать перед run_x.sh
 tools/run_x.sh --path . --resolution 960x540 -- --test --touch --preset=0   # тест с окном; скриншоты ~/.local/share/GranitOps/test_*.png
 godot --headless --path . --export-debug "Android arm64" /tmp/x.apk         # отладочный APK (подпись debug.keystore из настроек)
+sh tools/nettest.sh [--x] [--map=N] [--timeout=СЕК]  # сетевой автотест кооператива: хост и клиент (`-- --nettest=host|client`, scripts/net_test.gd)
+                           # через 127.0.0.1; по умолчанию headless, --x — два окна 802x360; логи /tmp/nettest ($NETTEST_DIR);
+                           # строки NETTEST[роль]: шаг ... OK/FAIL/SKIP, итог PASS/FAIL, трафик Б/с; код 0 только если оба PASS
 ```
 
 Из экспорта исключены `tools/*`, превью-сцены, `assets/vehicles/src/*`, `*.md`, `*.txt` (`exclude_filter` в `export_presets.cfg`) —
