@@ -19,6 +19,22 @@ uniform float grass_vert = 1.0;
 // тёплые/холодные разводы земли и полосы слоёв на скале
 uniform float strata = 0.0;
 
+#ifdef LIGHTMAP
+// запечённая карта света (LightBake): R — тень солнца, G — AO, B — тень от одного рельефа; рамка по lm_xf: (x0, z0, 1/размер)
+uniform sampler2D lightmap : filter_linear_mipmap, repeat_disable;
+uniform vec3 lm_xf = vec3(0.0, 0.0, 0.001);
+// дальность динамической тени солнца: до x — только она, к y — только запечённая
+uniform vec2 shadow_fade = vec2(20.0, 28.0);
+varying vec2 lm_v;
+#endif
+#ifdef LOW
+// «Низкое»: макро-цвет (разводы, пятна травы, дорога) запечён в текстуру: rgb — множитель к обесцвеченной tex_a (/2), a — к скале (/1.6)
+uniform sampler2D tint_map : filter_linear_mipmap, repeat_disable;
+#ifndef LIGHTMAP
+uniform vec3 lm_xf = vec3(0.0, 0.0, 0.001);
+#endif
+#endif
+
 varying vec3 wpos;
 varying float slope;
 
@@ -31,6 +47,20 @@ void vertex() {
 }
 
 void fragment() {
+#ifdef LOW
+	vec4 tm = texture(tint_map, (wpos.xz - lm_xf.xy) * lm_xf.z);
+	vec3 a = texture(tex_a, UV).rgb;
+	vec3 alb = mix(vec3(dot(a, vec3(0.3, 0.59, 0.11))), a, 0.72) * tint * tm.rgb * 2.0;
+	float wr = clamp(COLOR.g * 1.3, 0.0, 1.0);
+	if (wr > 0.001) {
+		vec3 r = texture(tex_r, UV * 0.55).rgb;
+		r = mix(vec3(dot(r, vec3(0.3, 0.59, 0.11))), r, 0.72) * tint * rock_dark * (tm.a * 1.6);
+		alb = mix(alb, r, wr);
+	}
+	ALBEDO = alb;
+	ROUGHNESS = mix(0.96, 0.86, wr);
+	SPECULAR = 0.2;
+#else
 	vec3 cam = CAMERA_POSITION_WORLD;
 	float dist = length(wpos - cam);
 	float m = texture(macro, wpos.xz * 0.011).r;
@@ -92,4 +122,22 @@ void fragment() {
 		vec3 nr = texture(nor_r, UV * 0.55).rgb;
 		NORMAL_MAP = mix(na, nr, wr);
 	}
+#endif
+#ifdef LIGHTMAP
+	vec3 lm = texture(lightmap, (wpos.xz - lm_xf.xy) * lm_xf.z).rgb;
+	// вблизи — динамическая тень (рельеф её не отбрасывает: берём тень рельефа из B), дальше — полностью запечённая
+	float lw = smoothstep(shadow_fade.x, shadow_fade.y, length(wpos - CAMERA_POSITION_WORLD));
+	lm_v = vec2(mix(lm.b, lm.r, lw) * mix(1.0, lm.g, 0.3), 1.0);
+	AO = lm.g;
+	AO_LIGHT_AFFECT = 0.0;
+#endif
 }
+#ifdef LIGHTMAP
+void light() {
+	float att = ATTENUATION;
+	if (LIGHT_IS_DIRECTIONAL) {
+		att *= lm_v.x;
+	}
+	DIFFUSE_LIGHT += clamp(dot(NORMAL, LIGHT), 0.0, 1.0) * att * LIGHT_COLOR / PI;
+}
+#endif
