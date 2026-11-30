@@ -1,4 +1,6 @@
-# Версия 2.0 — прогресс
+# Прогресс разработки (версии 2.x)
+
+Держать в синхроне с CLAUDE.md (раздел «Текущее состояние»).
 
 **27.11.2026, 22:45 UTC: версия 2.0 (versionCode 10) собрана — debug APK `build/GranitOps-2.0-debug.apk` (262 МБ, подпись debug.keystore).**
 Сделано 27.11: инфраструктура Linux (setup_linux.sh, check.sh, run_x.sh), меню выбора карты, машины (тест, физика, ИИ, LOD),
@@ -28,8 +30,7 @@
   шаги с поверхностью; tools/build_sfx.py, tools/sfx_test.gd. Не проверено на слух.
 
 НЕ доделано — производительность CPU/треугольники (агент Opus остановлен на середине, НЕ ПРОВЕРЕНО):
-- Код сохранён: ветка на GitHub `claude/wip-perf-2.1` (коммиты 4d0c016, 5b7b078, с перепеченными ассетами) и патч wip/perf_opus_wip.patch
-  (только scripts/tools/CLAUDE.md; перепеченные assets/maps/*_terrain.res и nav в патч не вошли — при применении перепечь `--bake --map=N`).
+- Код сохранён: ветка на GitHub `claude/wip-perf-2.1` (коммиты 4d0c016, 5b7b078, с перепеченными ассетами).
 - Содержимое WIP: scripts/prof.gd (профайлер `--prof`), правки ИИ/навигации в level.gd, ui_batch.gd (аллокации глифов), hud, far_crowd,
   settings (LOD/дальности по пресетам), terrain.gdshader, vehicle.gd.
 
