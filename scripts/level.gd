@@ -775,7 +775,7 @@ func apply_quality() -> void:
 			terrain_mat.shader = tsh
 		# запечённая тень солнца подменяет динамическую за границей теней (0.7..1.0 дальности теней)
 		var sd := Settings.shadow_distance() if sh > 0 else 0.0
-		terrain_mat.set_shader_parameter("shadow_fade", Vector2(sd * 0.7, maxf(sd, 0.01)))
+		terrain_mat.set_shader_parameter("shadow_fade", Vector2(sd * 0.8, maxf(sd, 0.01)))
 	Mats.apply_quality()
 	var veg: int = int(d.veg)
 	for v in veg_nodes:
