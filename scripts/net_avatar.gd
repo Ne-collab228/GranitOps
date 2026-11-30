@@ -1,0 +1,123 @@
+class_name NetAvatar
+extends Enemy
+## Товарищ по сети: солдат (тот же скелет, что у противника) в своей форме, имя над головой.
+## Позиция/поворот/присед приходят пакетами ~20 Гц и сглаживаются. Без коллизий (огонь по своим выключен).
+## Для ИИ ботов (на хосте) — цель как Player: aim_point(), dead, crouching, sprinting, fired_recently(), velocity, vehicle.
+
+const TINTS := [Color(0.55, 0.75, 1.0), Color(1.0, 0.85, 0.5), Color(0.7, 1.0, 0.65), Color(1.0, 0.65, 0.85)]
+
+var peer := 0
+var pname := ""
+var dead := false
+var crouching := false
+var sprinting := false
+var fired_t := 99.0
+var vehicle: Vehicle = null
+var slot := 0
+var hp_net := 100
+var steer := 0.0
+var throttle := 0.0
+var tint_i := 0
+var label: Label3D
+var _from := Vector3.ZERO
+var _to := Vector3.ZERO
+var _t := 1.0
+var _yaw_to := 0.0
+var _got := false
+
+
+func _ready() -> void:
+	kind = 0
+	hold = true
+	super._ready()
+	collision_layer = 0
+	collision_mask = 0
+	shape.disabled = true
+	state = St.COMBAT
+	var mat := Mats.soldier("soldier_a").duplicate() as StandardMaterial3D
+	mat.albedo_color = TINTS[tint_i % TINTS.size()]
+	for mi in _lod_mis:
+		mi.material_override = mat
+	label = Label3D.new()
+	label.text = pname
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.fixed_size = true
+	label.pixel_size = 0.0009
+	label.font_size = 26
+	label.outline_size = 8
+	label.no_depth_test = true
+	label.modulate = TINTS[tint_i % TINTS.size()]
+	label.position = Vector3(0, 2.15, 0)
+	label.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(label)
+	_from = global_position
+	_to = global_position
+
+
+func aim_point() -> Vector3:
+	if vehicle:
+		return vehicle.seat_pos()
+	return global_position + Vector3(0, (1.07 if crouching else 1.62) - 0.28, 0)
+
+
+func fired_recently() -> bool:
+	return fired_t < 1.0
+
+
+## Новое состояние из сети (позиция ног, поворот, наклон взгляда, флаги).
+func net_state(pos: Vector3, yaw_: float, pitch: float, crouch_: bool, dead_: bool, sprint_: bool, fired: bool, veh: Vehicle, vel: Vector3) -> void:
+	if not _got or pos.distance_to(global_position) > 12.0:
+		global_position = pos
+		_from = pos
+		reset_physics_interpolation()
+	else:
+		_from = global_position
+	_got = true
+	_to = pos
+	_t = 0.0
+	_yaw_to = yaw_
+	aim_pitch = clampf(pitch, -1.0, 1.0)
+	crouching = crouch_
+	want_crouch = crouch_
+	sprinting = sprint_
+	if fired:
+		fired_t = minf(fired_t, 0.5)
+	vehicle = veh
+	visible = veh == null
+	velocity = vel
+	if dead_ != dead:
+		dead = dead_
+		if dead:
+			state = St.DEAD
+			dead_t = 0.0
+			fall_sign = 1.0
+			fall_roll = randf_range(-0.3, 0.3)
+			set_process(true)
+		else:
+			state = St.COMBAT
+			pivot.rotation = Vector3(0, yaw, 0)
+			pivot.position = Vector3.ZERO
+			_set_done = false
+			set_process(true)
+			set_physics_process(true)
+	if not dead:
+		state = St.IDLE if sprinting else St.COMBAT
+
+
+func shot_fx() -> void:
+	recoil_s = 1.0
+	fired_t = 0.0
+
+
+func _physics_process(delta: float) -> void:
+	if _t < 1.0:
+		_t = minf(1.0, _t + delta / 0.06)
+		global_position = _from.lerp(_to, _t)
+	target_yaw = _yaw_to
+	if not dead:
+		_turn(delta)
+
+
+func _process(delta: float) -> void:
+	fired_t += delta
+	_anim(delta)

@@ -15,6 +15,8 @@ var ballistics: Ballistics
 var hud: Hud
 var mission: Mission
 var enemies: Array[Enemy] = []
+## Цели ботов: локальный игрок + товарищи по сети (NetAvatar, только у хоста). Одиночка — [player].
+var targets: Array = []
 var vehicles: Array[Vehicle] = []
 var autostart := false
 ## Запуск теста памяти после перезагрузки сцены (кнопка в настройках).
@@ -41,6 +43,8 @@ func reset_stats() -> void:
 ## Шум: проверять звук идут только двое ближайших, остальные занимают оборону на месте и смотрят в его сторону.
 ## Раньше на любой выстрел к игроку сбегался весь гарнизон.
 func noise(pos: Vector3, radius: float) -> void:
+	if Net.online and not Net.is_host():
+		return  # у клиента боты — куклы, слышит хост
 	var heard: Array = []
 	for e in enemies:
 		if is_instance_valid(e) and e.alive() and e.global_position.distance_to(pos) <= radius:
@@ -52,6 +56,28 @@ func noise(pos: Vector3, radius: float) -> void:
 		if go:
 			scouts += 1
 		e.hear(pos, radius, go)
+
+
+## Квадрат расстояния до ближайшей цели ботов (живой или нет — для прореживания ИИ).
+func nearest_target_d2(pos: Vector3) -> float:
+	var best := 1.0e12
+	for t in targets:
+		if is_instance_valid(t):
+			best = minf(best, pos.distance_squared_to((t as Node3D).global_position))
+	return best
+
+
+## Ближайшая живая цель (Player или NetAvatar) или null.
+func nearest_target(pos: Vector3) -> Node3D:
+	var best: Node3D = null
+	var bd := 1.0e12
+	for t in targets:
+		if is_instance_valid(t) and not t.dead:
+			var d := pos.distance_squared_to((t as Node3D).global_position)
+			if d < bd:
+				bd = d
+				best = t
+	return best
 
 
 ## Сколько противников сейчас идут в атаку на игрока (не больше двух одновременно).
@@ -139,7 +165,7 @@ func _setup_input() -> void:
 ## Автотесты рассчитаны на фиксированную точку появления и полную расстановку противников.
 func test_mode() -> bool:
 	var a := OS.get_cmdline_user_args()
-	return "--test" in a or "--touchtest" in a or arg_prefix("--gunshots") or "--bench" in a or "--vehtest" in a or "--roadcheck" in a or "--det" in a
+	return "--test" in a or "--touchtest" in a or arg_prefix("--gunshots") or "--bench" in a or "--vehtest" in a or "--roadcheck" in a or "--det" in a or "--nettest" in a
 
 
 ## Есть ли аргумент командной строки, начинающийся с prefix.

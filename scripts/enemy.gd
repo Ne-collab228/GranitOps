@@ -96,6 +96,14 @@ var fall_sign := 1.0
 var fall_roll := 0.0
 ## Сколько секунд противник ещё отмечен на экране игрока.
 var mark_t := 0.0
+## Текущая цель (Player или NetAvatar товарища — в сети у хоста).
+var tgt = null
+## Сеть, клиент: кукла — без ИИ, позиция/поза из снапшотов хоста.
+var puppet := false
+var _n_from := Vector3.ZERO
+var _n_to := Vector3.ZERO
+var _n_t := 1.0
+var _n_got := false
 
 
 func setup(sp: Dictionary) -> void:
@@ -181,26 +189,66 @@ func eye_pos() -> Vector3:
 
 
 # ------------------------------------------------------------------ восприятие
-func _perceive(dt: float) -> void:
-	var p: Player = Game.player
-	var was := sees
-	sees = false
-	if p == null or p.dead:
-		return
+## Видна ли цель: -1 — вне поля зрения (луч не пускали), 0 — закрыта, 1 — видна.
+func _can_see(p) -> int:
 	var eye := eye_pos()
 	var tp: Vector3 = p.aim_point()
 	var to := tp - eye
 	var dist := to.length()
-	if dist < VIEW[kind] * DIFF_VIEW[Game.difficulty()]:
-		var fwd := Vector3(-sin(yaw), 0, -cos(yaw))
-		var flat := Vector3(to.x, 0, to.z)
-		var ang := fwd.angle_to(flat) if flat.length() > 0.01 else 0.0
-		var half := deg_to_rad(105.0 if (state == St.COMBAT or alert) else 62.0)
-		if ang < half or dist < 3.5:
-			var q := PhysicsRayQueryParameters3D.create(eye, tp, Game.L_WORLD)
-			if p.vehicle:
-				q.exclude = [p.vehicle.get_rid()]
-			sees = get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+	if dist >= VIEW[kind] * DIFF_VIEW[Game.difficulty()]:
+		return -1
+	var fwd := Vector3(-sin(yaw), 0, -cos(yaw))
+	var flat := Vector3(to.x, 0, to.z)
+	var ang := fwd.angle_to(flat) if flat.length() > 0.01 else 0.0
+	var half := deg_to_rad(105.0 if (state == St.COMBAT or alert) else 62.0)
+	if ang >= half and dist >= 3.5:
+		return -1
+	var q := PhysicsRayQueryParameters3D.create(eye, tp, Game.L_WORLD)
+	if p.vehicle:
+		q.exclude = [p.vehicle.get_rid()]
+	return 1 if get_world_3d().direct_space_state.intersect_ray(q).is_empty() else 0
+
+
+## Выбор цели: одиночка — единственный игрок; в сети — ближайший видимый (не больше двух лучей), иначе прежний/ближайший живой.
+func _choose_target():
+	var ts: Array = Game.targets
+	if ts.size() == 1:
+		var p0 = ts[0]
+		if not is_instance_valid(p0) or p0.dead:
+			return null
+		sees = _can_see(p0) == 1
+		return p0
+	var cand: Array = []
+	for t in ts:
+		if is_instance_valid(t) and not t.dead:
+			cand.append(t)
+	if cand.is_empty():
+		return null
+	var gp := global_position
+	cand.sort_custom(func(a, b): return gp.distance_squared_to(a.global_position) < gp.distance_squared_to(b.global_position))
+	var rays := 0
+	for t in cand:
+		var r := _can_see(t)
+		if r == 1:
+			sees = true
+			return t
+		if r == 0:
+			rays += 1
+			if rays >= 2:
+				break
+	if tgt != null and is_instance_valid(tgt) and not tgt.dead:
+		return tgt
+	return cand[0]
+
+
+func _perceive(dt: float) -> void:
+	var was := sees
+	sees = false
+	var p = _choose_target()
+	if p == null:
+		return
+	tgt = p
+	var dist: float = (p.aim_point() - eye_pos()).length()
 	if sees:
 		last_known = p.global_position
 		if state == St.COMBAT:
@@ -346,8 +394,8 @@ func _at_cover() -> bool:
 
 
 func _think_combat(dt: float) -> void:
-	var p: Player = Game.player
-	if p.dead:
+	var p = tgt
+	if p == null or not is_instance_valid(p) or p.dead:
 		_calm()
 		return
 	if sees:
@@ -400,7 +448,9 @@ func _think_combat(dt: float) -> void:
 ## 2 — бот идёт в укрытие.
 func _pick_cover() -> int:
 	var pts: PackedVector3Array = Game.level.cover_points
-	var p: Player = Game.player
+	var p = tgt
+	if p == null or not is_instance_valid(p):
+		return 0
 	var eye: Vector3 = p.aim_point()
 	var space := get_world_3d().direct_space_state
 	var best := -1
@@ -566,7 +616,9 @@ func muzzle_pos() -> Vector3:
 
 
 func _shoot() -> void:
-	var p: Player = Game.player
+	var p = tgt
+	if p == null or not is_instance_valid(p):
+		return
 	var muzzle := muzzle_pos()
 	var bullet_speed := 820.0 if kind == 2 else 715.0
 	var target: Vector3 = p.aim_point()
@@ -586,9 +638,12 @@ func _shoot() -> void:
 	var side := dir.cross(Vector3.UP).normalized()
 	var up := side.cross(dir)
 	dir = (dir + side * randfn(0.0, sigma) + up * randfn(0.0, sigma * 0.8)).normalized()
-	Game.ballistics.fire(muzzle, dir, bullet_speed, DAMAGE[kind] * DIFF_DMG[d], self, false, randi() % 3 == 0, muzzle, 0.3)
+	var tracer := randi() % 3 == 0
+	Game.ballistics.fire(muzzle, dir, bullet_speed, DAMAGE[kind] * DIFF_DMG[d], self, false, tracer, muzzle, 0.3)
 	Game.fx.flash(muzzle + dir * 0.12)
-	Sfx.gunshot("shot_enemy", muzzle, p.global_position, 2.0 if kind == 2 else 0.0)
+	Sfx.gunshot("shot_enemy", muzzle, Game.player.global_position, 2.0 if kind == 2 else 0.0)
+	if Net.online:
+		Net.enemy_shot(self, muzzle, dir, DAMAGE[kind] * DIFF_DMG[d], tracer)
 	recoil_s = 1.0
 	mark_t = maxf(mark_t, 5.0)
 	mag -= 1
@@ -600,6 +655,9 @@ func _shoot() -> void:
 # ------------------------------------------------------------------ движение
 func _physics_process(delta: float) -> void:
 	if state == St.DEAD:
+		return
+	if puppet:
+		_puppet_step(delta)
 		return
 	var t0 := Time.get_ticks_usec()
 	_phys(delta)
@@ -616,10 +674,9 @@ var _tick_acc := 0.0
 
 
 func _phys(delta: float) -> void:
-	var p: Player = Game.player
-	if p == null:
+	if Game.player == null:
 		return
-	var d2 := global_position.distance_squared_to(p.global_position)
+	var d2 := Game.nearest_target_d2(global_position)
 	if state != St.COMBAT and d2 > THIN_D * THIN_D:
 		_tick_acc += delta
 		var every := 4 if d2 > 22500.0 else 2
@@ -654,7 +711,7 @@ func _phys(delta: float) -> void:
 		# дальний бот стоит на месте (не в тревоге): без физики движения, только поворот
 		_turn(delta)
 		return
-	_move(delta, p)
+	_move(delta, tgt)
 
 
 func _turn(delta: float) -> void:
@@ -665,7 +722,7 @@ func _turn(delta: float) -> void:
 	pivot.rotation.y = yaw
 
 
-func _move(delta: float, p: Player) -> void:
+func _move(delta: float, p) -> void:
 	var moving := false
 	if not path.is_empty() and not hold:
 		var to := path[path_i] - global_position
@@ -705,7 +762,7 @@ func _move(delta: float, p: Player) -> void:
 			Prof.add(Prof.MOVE, Time.get_ticks_usec() - t0)
 			settle -= 1
 	aim_pitch = 0.0
-	if state == St.COMBAT and sees:
+	if state == St.COMBAT and sees and p != null and is_instance_valid(p):
 		var tp: Vector3 = p.aim_point()
 		var d := tp - eye_pos()
 		target_yaw = atan2(-d.x, -d.z)
@@ -733,6 +790,10 @@ func _move_kin(delta: float) -> void:
 # ------------------------------------------------------------------ урон
 func take_hit(dmg: float, pos: Vector3, dir: Vector3, origin: Vector3) -> Dictionary:
 	if state == St.DEAD:
+		return {}
+	if puppet:
+		flinch = 1.0
+		Game.fx.impact(pos, -dir, "body", dir)
 		return {}
 	var head: Vector3 = skel.global_transform * (skel.get_bone_global_pose(HEAD) * Vector3(0, 0.15, 0))
 	var rel := head - pos
@@ -768,7 +829,7 @@ func take_hit(dmg: float, pos: Vector3, dir: Vector3, origin: Vector3) -> Dictio
 
 
 func take_blast(dmg: float, from: Vector3) -> bool:
-	if state == St.DEAD:
+	if state == St.DEAD or puppet:
 		return false
 	hp -= dmg
 	if hp <= 0.0:
@@ -779,6 +840,8 @@ func take_blast(dmg: float, from: Vector3) -> bool:
 
 
 func _die(dir: Vector3) -> void:
+	if Net.online and not puppet:
+		Net.enemy_died(self, dir)
 	state = St.DEAD
 	Game.pushers.erase(self)
 	_release_cover()
@@ -934,3 +997,43 @@ func _pose(delta: float, limp := 0.0) -> void:
 	var lt := gun_pos + gun_rot * Vector3(0.0, -0.03, -0.24)
 	SoldierRig.arm_ik(skel, R_ARM, R_FORE, Vector3(0.21, 0.22, 0), rt, Vector3(0.7, -0.7, 0.3))
 	SoldierRig.arm_ik(skel, L_ARM, L_FORE, Vector3(-0.21, 0.22, 0), lt, Vector3(-0.6, -0.8, 0.1))
+
+
+# ------------------------------------------------------------------ сеть (кукла у клиента)
+## Снапшот хоста: позиция, поворот, наклон оружия, флаги (биты 0-1 состояние, 2 присед, 3 блик/видит).
+func net_apply(pos: Vector3, yaw_: float, pitch: float, f: int) -> void:
+	if state == St.DEAD:
+		return
+	if not _n_got or pos.distance_squared_to(global_position) > 64.0:
+		global_position = pos
+		_n_from = pos
+		reset_physics_interpolation()
+	else:
+		_n_from = global_position
+	_n_got = true
+	_n_to = pos
+	_n_t = 0.0
+	target_yaw = yaw_
+	aim_pitch = pitch
+	var st := f & 3
+	state = St.COMBAT if st == 2 else (St.INVESTIGATE if st == 1 else St.IDLE)
+	want_crouch = f & 4 != 0
+	sees = f & 8 != 0
+	react_t = 0.0
+
+
+func _puppet_step(delta: float) -> void:
+	if _n_t < 1.0:
+		_n_t = minf(1.0, _n_t + delta / 0.11)
+		var np := _n_from.lerp(_n_to, _n_t)
+		velocity = (np - global_position) / maxf(delta, 0.001)
+		global_position = np
+	else:
+		velocity = Vector3.ZERO
+	_turn(delta)
+
+
+## Смерть по сообщению хоста.
+func net_die(dir: Vector3) -> void:
+	if state != St.DEAD:
+		_die(dir)
