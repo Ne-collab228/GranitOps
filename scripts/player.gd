@@ -240,6 +240,15 @@ func look_touch(rel: Vector2) -> void:
 
 
 func _read_input(delta: float) -> void:
+	if Game.ui_lock:  # сетевая пауза: меню поверх живого мира, ввод не должен двигать игрока
+		in_move = Vector2.ZERO
+		in_fire = false
+		in_fire_pressed = false
+		_fire_prev = false
+		in_ads = false
+		in_interact = false
+		_crouch_hold = false
+		return
 	var mouse_ok := not Settings.touch_ui and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
 	in_move = Vector2(Input.get_axis("move_left", "move_right"), Input.get_axis("move_back", "move_forward")) + t_move
 	if in_move.length() > 1.0:

@@ -104,8 +104,9 @@ func _process(delta: float) -> void:
 			_send()
 	if _rx:
 		while _rx.get_available_packet_count() > 0:
+			var pkt := _rx.get_packet()  # IP относится к последнему прочитанному пакету — читать после get_packet()
 			var ip := _rx.get_packet_ip()
-			_parse(_rx.get_packet().get_string_from_utf8(), ip)
+			_parse(pkt.get_string_from_utf8(), ip)
 		var now := Time.get_ticks_msec() / 1000.0
 		for k in games.keys():
 			if now - float(games[k].t) > TTL:

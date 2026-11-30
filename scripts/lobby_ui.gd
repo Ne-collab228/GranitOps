@@ -73,6 +73,21 @@ func _center_box(key: String, width: float) -> VBoxContainer:
 	return v
 
 
+## Половина экрана по якорям (левая 0..0.54, правая 0.56..1), с отступами — не перекрываются при любом соотношении сторон.
+func _half(parent: Control, is_left: bool) -> PanelContainer:
+	var pc := PanelContainer.new()
+	pc.anchor_top = 0.0
+	pc.anchor_bottom = 1.0
+	pc.anchor_left = 0.0 if is_left else 0.56
+	pc.anchor_right = 0.54 if is_left else 1.0
+	pc.offset_left = 40 if is_left else 0
+	pc.offset_right = 0 if is_left else -40
+	pc.offset_top = 30
+	pc.offset_bottom = -30
+	parent.add_child(pc)
+	return pc
+
+
 func _title(text: String) -> Label:
 	var t: Label = menu._label(text, 34, SAND)
 	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -89,7 +104,10 @@ func _name_row(edit_out: Array) -> HBoxContainer:
 	e.custom_minimum_size = Vector2(300, 54)
 	e.add_theme_font_size_override("font_size", 24)
 	e.text_changed.connect(func(t: String):
-		Net.my_name = t.strip_edges() if t.strip_edges() != "" else "Игрок")
+		Net.my_name = t.strip_edges() if t.strip_edges() != "" else "Игрок"
+		for o in [_name_host, _name_join]:  # второе поле показывает то же имя
+			if o != null and o != e and o.text != t:
+				o.text = t)
 	e.text_submitted.connect(func(_t): e.release_focus())
 	h.add_child(e)
 	edit_out.append(e)
@@ -127,13 +145,7 @@ func _build_home() -> void:
 
 func _build_host() -> void:
 	var c: Control = menu._panel("lobby_host", 0.5)
-	var left := PanelContainer.new()
-	left.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	left.offset_left = 50
-	left.offset_right = 840
-	left.offset_top = 40
-	left.offset_bottom = -40
-	c.add_child(left)
+	var left := _half(c, true)
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 10)
 	left.add_child(v)
@@ -159,13 +171,7 @@ func _build_host() -> void:
 	hb.add_child(_start_btn)
 	hb.add_child(menu._button("НАЗАД", back, 240.0))
 
-	var right := PanelContainer.new()
-	right.set_anchors_preset(Control.PRESET_RIGHT_WIDE)
-	right.offset_left = -700
-	right.offset_right = -50
-	right.offset_top = 40
-	right.offset_bottom = -40
-	c.add_child(right)
+	var right := _half(c, false)
 	var rv := VBoxContainer.new()
 	rv.add_theme_constant_override("separation", 10)
 	right.add_child(rv)
@@ -200,6 +206,16 @@ func _build_host() -> void:
 	rv.add_child(note)
 
 
+## Экранная клавиатура Android закрывает нижнюю часть экрана — на время ввода поднять правую панель.
+func _kbd_shift(on: bool) -> void:
+	var panel: Control = _ip_edit.get_parent().get_parent()
+	if on:
+		await get_tree().create_timer(0.35).timeout  # высота клавиатуры известна не сразу
+	var sh := -clampf(float(DisplayServer.virtual_keyboard_get_height()) * 0.5, 0.0, 200.0) if on and _ip_edit.has_focus() else 0.0
+	panel.offset_top = 30.0 + sh
+	panel.offset_bottom = -30.0 + sh
+
+
 func _mark_maps() -> void:
 	for i in _map_btns.size():
 		(_map_btns[i] as Button).modulate = Color.WHITE if i == host_map else Color(0.75, 0.75, 0.75)
@@ -207,13 +223,7 @@ func _mark_maps() -> void:
 
 func _build_join() -> void:
 	var c: Control = menu._panel("lobby_join", 0.5)
-	var left := PanelContainer.new()
-	left.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	left.offset_left = 50
-	left.offset_right = 840
-	left.offset_top = 40
-	left.offset_bottom = -40
-	c.add_child(left)
+	var left := _half(c, true)
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 10)
 	left.add_child(v)
@@ -230,13 +240,7 @@ func _build_join() -> void:
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	v.add_child(hint)
 
-	var right := PanelContainer.new()
-	right.set_anchors_preset(Control.PRESET_RIGHT_WIDE)
-	right.offset_left = -700
-	right.offset_right = -50
-	right.offset_top = 40
-	right.offset_bottom = -40
-	c.add_child(right)
+	var right := _half(c, false)
 	var rv := VBoxContainer.new()
 	rv.add_theme_constant_override("separation", 12)
 	right.add_child(rv)
@@ -263,6 +267,8 @@ func _build_join() -> void:
 			_ip_edit.text = clean
 			_ip_edit.caret_column = clean.length())
 	_ip_edit.text_submitted.connect(func(_t): _ip_edit.release_focus())
+	_ip_edit.focus_entered.connect(func(): _kbd_shift(true))
+	_ip_edit.focus_exited.connect(func(): _kbd_shift(false))
 	rv.add_child(_ip_edit)
 	rv.add_child(menu._button("ПОДКЛЮЧИТЬСЯ", _connect_manual, 300.0))
 	_join_status = menu._label("", 20, Color(1, 0.8, 0.5))
@@ -387,12 +393,12 @@ func _on_disconnected(reason: String) -> void:
 	var text := "Связь потеряна: %s." % reason
 	if Game.playing and Game.main != null:
 		# посреди боя: ядро Net само закрывает миссию (Main.restart), меню покажет это сообщение.
-		# Подстраховка: если через полсекунды бой всё ещё идёт — закрываем сами.
+		# Подстраховка на таймере дерева (этот узел уйдёт вместе со сценой): если бой идёт — закрыть самим.
 		Engine.set_meta("lobby_notice", text)
 		var main: Node = Game.main
-		await get_tree().create_timer(0.5, true, false, true).timeout
-		if is_instance_valid(main) and Game.playing:
-			main.restart(false)
+		get_tree().create_timer(0.5, true, false, true).timeout.connect(func():
+			if is_instance_valid(main) and Game.playing:
+				main.restart(false))
 	else:
 		show_message(text)
 
@@ -455,7 +461,7 @@ func _refresh_games() -> void:
 	var sig := ""
 	for k in disc.games:
 		var g: Dictionary = disc.games[k]
-		sig += "%s|%s|%d|%d;" % [g.ip, g.name, g.map, g.count]
+		sig += "%s|%s|%d|%d|%d|%s;" % [g.ip, g.name, g.map, g.count, g.port, g.ver_ok]
 	if sig == _games_sig:
 		return
 	_games_sig = sig
@@ -554,6 +560,8 @@ func _run_test() -> void:
 	var judge := LobbyJudge.new()
 	judge.role = role
 	judge.file = ProjectSettings.globalize_path(RESULT_FILE)
+	if role == "host" and FileAccess.file_exists(judge.file):
+		DirAccess.remove_absolute(judge.file)  # старый итог удалить ДО создания судьи, иначе он засчитает его
 	get_tree().root.add_child(judge)
 	while menu.current != "main":
 		await get_tree().process_frame
@@ -565,8 +573,6 @@ func _run_test() -> void:
 
 
 func _test_host(judge: LobbyJudge) -> void:
-	if FileAccess.file_exists(judge.file):
-		DirAccess.remove_absolute(judge.file)
 	# проверка разбора маяка: чужая версия помечается, своя нет
 	var nd := NetDiscovery.new()
 	nd._parse("GRANIT|0.0.bad|x1|А|0|1|24680", "10.0.0.5")
@@ -620,8 +626,6 @@ func _test_host(judge: LobbyJudge) -> void:
 
 
 func _test_client(judge: LobbyJudge) -> void:
-	if FileAccess.file_exists(judge.file):
-		DirAccess.remove_absolute(judge.file)
 	var problems := PackedStringArray()
 	_name_join.text = "Друг"
 	Net.my_name = "Друг"
