@@ -511,8 +511,6 @@ func _draw_hud(c: Control, p: Player) -> void:
 			ub.static_mode = false
 		if not map.open and not _dbg_hide.has("marks"):
 			_goal_marks(c, p, mis)
-	if Net.online and Net.in_match:
-		_mate_hud(c, p)
 		for o in mis.objectives:
 			var done: bool = o.done
 			var locked: bool = o.get("locked", false)
@@ -538,6 +536,9 @@ func _draw_hud(c: Control, p: Player) -> void:
 		ub.draw_rect(Rect2(ax2 - 5.0, cy - 17.0, 10.0, 9.0), blue)
 		if w.reserve[w.cur] <= int(d.mag):
 			text(c, Vector2(ax2 - 50.0, cy + 72.0), "патроны %d м" % int(ta.length()), 12, blue, HORIZONTAL_ALIGNMENT_CENTER, 100.0)
+
+	if Net.online and Net.in_match:
+		_mate_hud(c, p)
 
 	# --- здоровье, броня, боезапас (низ по центру), подсказки и сообщения: надписи меняются редко — неподвижный слой
 	ub.static_mode = true
@@ -590,6 +591,48 @@ func _draw_hud(c: Control, p: Player) -> void:
 ## Всё через UiBatch (фигуры — атлас, текст — последним); новых вызовов отрисовки нет.
 const MATE_FAR := 150.0
 var mate_feed: Array = []  # [текст, осталось секунд, цвет]
+var _mate_pts := PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
+var _mate_rows: Array = []
+var _mate_lbl := {}  # peer -> [метры, строка «имя  Nм»]
+var _mate_box_key := ""
+var _mate_box_x := 0.0
+
+
+## Подпись над товарищем: строка пересобирается только при смене целых метров.
+func _mate_label(av: NetAvatar, dist: float) -> String:
+	var m := int(dist)
+	var e: Array = _mate_lbl.get(av.peer, [-1, ""])
+	if int(e[0]) != m:
+		e = [m, "%s  %dм" % [av.pname, m]]
+		_mate_lbl[av.peer] = e
+	return String(e[1])
+
+
+## X левого края списка отряда: сдвигается влево, если прямоугольник задевает сенсорные кнопки (в т.ч. с пользовательской раскладкой).
+func _mate_list_x(sz: Vector2, n: int) -> float:
+	var key := "%d_%d_%d" % [n, int(sz.x), int(sz.y)]
+	if key == _mate_box_key:
+		return _mate_box_x
+	_mate_box_key = key
+	var x := sz.x - 196.0
+	if Settings.touch_ui:
+		var h := 38.0 * n + 18.0 * 4.0 + 6.0
+		for _i in 8:
+			var box := Rect2(x - 8.0, 84.0, 198.0, h)
+			var hit := false
+			for b in TouchControls.BTN:
+				var bp := TouchControls.btn_pos_for(b, sz)
+				var br := TouchControls.btn_r(b) + 4.0
+				var nx := clampf(bp.x, box.position.x, box.end.x)
+				var ny := clampf(bp.y, box.position.y, box.end.y)
+				if Vector2(nx, ny).distance_to(bp) < br:
+					hit = true
+					x = minf(x, bp.x - br - 190.0 + 8.0)
+					break
+			if not hit:
+				break
+	_mate_box_x = x
+	return x
 
 
 func _mate_color(av: NetAvatar) -> Color:
@@ -604,7 +647,7 @@ func _mate_event(peer: int, kind: String) -> void:
 	var what := {"joined": "подключился", "died": "погиб", "respawned": "возродился"}.get(kind, "") as String
 	if what == "":
 		return
-	mate_feed.append([nm + " " + what, 5.0, _mate_color(av) if av != null else Color(1, 1, 1)])
+	mate_feed.append([nm + " " + what, 5.0, _mate_color(av) if is_instance_valid(av) else Color(1, 1, 1)])
 	while mate_feed.size() > 4:
 		mate_feed.pop_front()
 
@@ -628,7 +671,8 @@ func _mate_hud(c: Control, p: Player) -> void:
 	var k := sz / Vector2(c.get_viewport_rect().size)
 	var inv := cam.global_transform.affine_inverse()
 	var grey := Color(0.62, 0.62, 0.62, 0.9)
-	var rows: Array = []
+	var rows := _mate_rows
+	rows.clear()
 	for id in Net.avatars:
 		var av: NetAvatar = Net.avatars[id]
 		if not is_instance_valid(av):
@@ -649,29 +693,32 @@ func _mate_hud(c: Control, p: Player) -> void:
 			else:
 				ub.tri(Rect2(sp.x - 7.0, sp.y - 13.0, 14.0, 12.0), Color(col, a), true, Color(0, 0, 0, 0.7))
 			if dist <= MATE_FAR:
-				text(c, sp + Vector2(-60, -18 if not av.dead else -20), "%s  %dм" % [av.pname, int(dist)], 12, Color(col, 0.95), HORIZONTAL_ALIGNMENT_CENTER, 120.0)
+				text(c, sp + Vector2(-60, -18 if not av.dead else -20), _mate_label(av, dist), 12, Color(col, 0.95), HORIZONTAL_ALIGNMENT_CENTER, 120.0)
 		else:
 			# вне экрана: стрелка у края в сторону товарища
 			var lp: Vector3 = inv * wp
-			var dir := Vector2(lp.x, -lp.y)
-			if dir.length() < 0.001 or behind and absf(lp.x) < 0.01:
-				dir = Vector2(1, 0) if dir.length() < 0.001 else Vector2(signf(dir.x) if dir.x != 0.0 else 1.0, dir.y).normalized()
+			var dir := Vector2(lp.x, 1.0).normalized() if behind else Vector2(lp.x, -lp.y)
+			if dir.length() < 0.001:
+				dir = Vector2(0, 1)
 			dir = dir.normalized()
 			var sx := (ctr.x - 40.0) / maxf(absf(dir.x), 0.0001)
 			var sy := (ctr.y - 70.0) / maxf(absf(dir.y), 0.0001)
 			var at := ctr + dir * minf(sx, sy)
 			var perp := Vector2(-dir.y, dir.x)
-			var pts := PackedVector2Array([at + dir * 11.0, at - dir * 7.0 + perp * 8.0, at - dir * 3.0, at - dir * 7.0 - perp * 8.0])
-			ub.draw_colored_polygon(pts, Color(col, 0.95))
-			pts.append(pts[0])
-			ub.draw_polyline(pts, Color(0, 0, 0, 0.7), 1.2)
+			_mate_pts[0] = at + dir * 11.0
+			_mate_pts[1] = at - dir * 7.0 + perp * 8.0
+			_mate_pts[2] = at - dir * 3.0
+			_mate_pts[3] = at - dir * 7.0 - perp * 8.0
+			_mate_pts[4] = _mate_pts[0]
+			ub.draw_colored_polygon(_mate_pts.slice(0, 4), Color(col, 0.95))
+			ub.draw_polyline(_mate_pts, Color(0, 0, 0, 0.7), 1.2)
 			if dist <= MATE_FAR:
 				var tp := at - dir * 20.0
 				text(c, tp + Vector2(-60, 4), av.pname, 12, Color(col, 0.95), HORIZONTAL_ALIGNMENT_CENTER, 120.0)
 
 	# --- список отряда: справа сверху под кнопкой паузы
-	var x := sz.x - 196.0
-	var y := 78.0
+	var x := _mate_list_x(sz, rows.size())
+	var y := 98.0
 	for av in rows:
 		var col2 := _mate_color(av)
 		var gone: bool = av.dead

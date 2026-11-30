@@ -122,7 +122,7 @@ func _draw_mini(p: Player) -> void:
 			var mq := r.position + Vector2((av.global_position.x - x0) / WINDOW, (av.global_position.z - z0) / WINDOW) * MINI
 			if r.has_point(mq):
 				ub.draw_circle(mq, 4.5, Color(0, 0, 0, 0.8))
-				_player_arrow(mq, -av._yaw_to, 0.85, NetAvatar.TINTS[av.tint_i % NetAvatar.TINTS.size()])
+				_player_arrow(mq, -av.yaw, 0.85, NetAvatar.TINTS[av.tint_i % NetAvatar.TINTS.size()])
 	var pq := r.position + Vector2((p.global_position.x - x0) / WINDOW, (p.global_position.z - z0) / WINDOW) * MINI
 	_player_arrow(pq, -p.yaw, 1.0, Color(0.95, 0.95, 0.55))
 	ub.draw_rect(r, Color(0, 0, 0, 0.85), false, 2.0)
@@ -169,7 +169,7 @@ func _draw_full(p: Player) -> void:
 				ub.draw_line(mq + Vector2(-4, -4), mq + Vector2(4, 4), Color(0.7, 0.7, 0.7), 2.0)
 				ub.draw_line(mq + Vector2(-4, 4), mq + Vector2(4, -4), Color(0.7, 0.7, 0.7), 2.0)
 			else:
-				_player_arrow(mq, -av._yaw_to, 1.5, mc)
+				_player_arrow(mq, -av.yaw, 1.5, mc)
 				ub.text(mq + Vector2(-40, -10), av.pname, 12, mc, HORIZONTAL_ALIGNMENT_CENTER, 80.0)
 	_player_arrow(o + Vector2(p.global_position.x, p.global_position.z) * sc, -p.yaw, 1.7, Color(0.95, 0.95, 0.55))
 	ub.text(Vector2(r.position.x + side * 0.5 - 10, r.position.y + 20), "С", 16, Color(1, 1, 1, 0.85), HORIZONTAL_ALIGNMENT_CENTER, 20.0)
