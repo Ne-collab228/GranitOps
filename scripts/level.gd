@@ -1003,12 +1003,29 @@ func apply_quality() -> void:
 		if not is_instance_valid(mi):
 			continue
 		var gi := mi as MeshInstance3D
+		# у части районов своя дальность (карта вызывает _far → veg_ranges, выставлена выше): её не сбрасывать
+		# (иначе на «Высоком» Порт рисовал весь город с пляжа: 850 тыс. треугольников, +50 вызовов)
+		var own := _own_range(gi)
 		if int(d.quality) >= 2:
-			gi.visibility_range_end = 0.0
+			gi.visibility_range_end = own
 		else:
 			var half_diag := gi.get_aabb().size.length() * 0.5
-			gi.visibility_range_end = (DISTRICT_FAR + half_diag) * float(d.draw) / 0.8
+			var r := (DISTRICT_FAR + half_diag) * float(d.draw) / 0.8
+			gi.visibility_range_end = minf(r, own) if own > 0.0 else r
 			gi.visibility_range_end_margin = 30.0
+	_apply_props_quality(d)
+
+
+## Дальность из veg_ranges с учётом настройки «draw» (0 — своей дальности нет).
+func _own_range(gi: GeometryInstance3D) -> float:
+	var dk: float = float(Settings.data.draw) if int(Settings.data.quality) >= 2 else float(Settings.data.draw) * 0.7
+	for v in veg_ranges:
+		if v[0] == gi:
+			return float(v[1]) * dk
+	return 0.0
+
+
+func _apply_props_quality(d: Dictionary) -> void:
 	for c in _props_root.get_children():
 		var mis: Array = Mats.mesh_instances(c)
 		var sz := 0.0
