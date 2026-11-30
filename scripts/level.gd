@@ -675,22 +675,24 @@ func _setup_environment() -> void:
 	env.sky = sky
 	env.background_energy_multiplier = 1.9
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_color = Color(0.66, 0.62, 0.56)
-	env.ambient_light_sky_contribution = 0.55
-	env.ambient_light_energy = 0.95
+	# ambient: холодный от неба сверху, тёплый от земли снизу (радиация неба по нормали) + общий мягкий подъём теней
+	env.ambient_light_color = Color(0.66, 0.64, 0.6)
+	env.ambient_light_sky_contribution = 0.5
+	env.ambient_light_energy = 1.25
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_AGX
 	env.tonemap_exposure = 1.0
 	env.fog_enabled = true
 	env.fog_light_color = Color(0.69, 0.73, 0.81)
 	env.fog_light_energy = 1.0
-	# лёгкая дымка: сильный туман «съедал» противников на дальних дистанциях
-	env.fog_density = 0.0005
+	# лёгкая дымка, плавно растёт от камеры (экспонента); цвет — из неба по направлению взгляда (aerial_perspective),
+	# небо у горизонта чуть окрашено туманом — стыка «стеной» нет; сильный туман «съедал» противников вдали
+	env.fog_density = 0.00045
 	env.fog_sun_scatter = 0.1
-	env.fog_aerial_perspective = 0.12
-	env.fog_sky_affect = 0.0
+	env.fog_aerial_perspective = 0.5
+	env.fog_sky_affect = 0.25
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.09
+	env.adjustment_contrast = 1.04
 	env.adjustment_saturation = 1.05
 	var we := WorldEnvironment.new()
 	we.environment = env
@@ -720,9 +722,9 @@ func apply_quality() -> void:
 		DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if sh >= 2 else DirectionalLight3D.SHADOW_ORTHOGONAL)
 	sun.directional_shadow_blend_splits = sh >= 4
 	env.glow_enabled = bool(d.glow)
-	env.glow_intensity = 0.5
-	env.glow_bloom = 0.04
-	env.glow_hdr_threshold = 1.1
+	env.glow_intensity = 0.4
+	env.glow_bloom = 0.02
+	env.glow_hdr_threshold = 1.25
 	env.ssao_enabled = bool(d.ssao) and Settings.is_rd
 	env.ssao_radius = 1.2
 	env.ssao_intensity = 1.6

@@ -118,18 +118,18 @@ func _terrain_tex() -> Dictionary:
 
 ## Южное море: светлое небо, тёплое солнце, голубоватая дымка.
 func _tune_environment() -> void:
-	env.tonemap_exposure = 1.02
-	env.adjustment_contrast = 1.17
-	env.adjustment_saturation = 1.12
+	env.tonemap_exposure = 1.04
+	env.adjustment_contrast = 1.05
+	env.adjustment_saturation = 1.1
 	env.ambient_light_color = Color(0.6, 0.68, 0.8)
 	env.ambient_light_sky_contribution = 0.58
-	env.ambient_light_energy = 0.92
+	env.ambient_light_energy = 1.25
 	env.fog_light_color = Color(0.68, 0.78, 0.88)
-	env.fog_density = 0.0007
-	env.fog_aerial_perspective = 0.5
-	env.fog_sun_scatter = 0.25
-	sun.light_color = Color(1.0, 0.91, 0.76)
-	sun.light_energy = 1.4
+	env.fog_density = 0.0006
+	env.fog_aerial_perspective = 0.6
+	env.fog_sun_scatter = 0.22
+	sun.light_color = Color(1.0, 0.92, 0.78)
+	sun.light_energy = 1.35
 
 
 # ------------------------------------------------------------------ рельеф и береговая линия
