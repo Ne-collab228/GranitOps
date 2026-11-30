@@ -230,6 +230,8 @@ func _on_peer_disconnected(id: int) -> void:
 	if not multiplayer.is_server():
 		return
 	var nm := String(players.get(id, {}).get("name", "Игрок"))
+	if in_match:
+		_left_names[id] = nm
 	players.erase(id)
 	loadouts.erase(id)
 	_loaded.erase(id)
@@ -1084,9 +1086,9 @@ func _host_rules(delta: float) -> void:
 			end_match(false)
 		return
 	_alive_t = 0.0
-	_evac_publish(at_lz, alive)
 	if at_lz == 0:
 		_evac_t = -1.0
+		_evac_publish(at_lz, alive)
 		return
 	if at_lz >= alive:
 		end_match(true)
@@ -1096,6 +1098,7 @@ func _host_rules(delta: float) -> void:
 		_evac_msg_t = 0.0
 	_evac_t -= delta
 	_evac_msg_t -= delta
+	_evac_publish(at_lz, alive)
 	if _evac_msg_t <= 0.0:
 		_evac_msg_t = 10.0
 		_msg_all("Эвакуация через %d с — у вертолёта %d из %d" % [int(ceil(_evac_t)), at_lz, alive])
@@ -1107,8 +1110,11 @@ func end_match(success: bool) -> void:
 	if _ended:
 		return
 	_ended = true
-	var team: Array = _team_report() if is_host() else []
+	var team: Array = []
 	if is_host():
+		_s_req_stats.rpc()  # свежие цифры клиентов до итогов
+		await get_tree().create_timer(0.4).timeout
+		team = _team_report()
 		_end.rpc(success, team)
 	_finish(success, team)
 
@@ -1293,12 +1299,16 @@ var _notice_t := 0.0
 var _evac_key := ""
 var _team := {}  # peer -> [убито, в голову, выстрелов, попаданий] (клиенты шлют раз в секунду)
 var _cstat_t := 0.0
+var _nomate_t := 0.0
+var _left_names := {}  # peer -> имя вышедшего бойца (его итоги остаются в отчёте)
 
 
 func _mission_reset() -> void:
 	_resp_t = -1.0
+	_nomate_t = 0.0
 	_evac_key = ""
 	_team.clear()
+	_left_names.clear()
 	grenades.clear()
 	_ovl_set("death", "")
 	_ovl_set("evac", "")
@@ -1316,8 +1326,13 @@ func _mission_tick(delta: float) -> void:
 	if p.dead:
 		if alive_mate_pos() == Vector3.INF:
 			_resp_t = -1.0
-			_ovl_set("death", "Вы погибли. Отряд уничтожен")
+			_nomate_t += delta
+			if _nomate_t > 1.5:  # не мельком: до первого пакета товарища его позиции ещё нет
+				_ovl_set("death", "Вы погибли. Отряд уничтожен")
+			else:
+				_ovl_set("death", "Вы погибли")
 		else:
+			_nomate_t = 0.0
 			if _resp_t < 0.0:
 				_resp_t = RESPAWN_T
 			_resp_t -= delta
@@ -1325,9 +1340,11 @@ func _mission_tick(delta: float) -> void:
 				_respawn_now()
 			else:
 				_ovl_set("death", "Вы погибли. Возрождение через %d с" % int(ceil(_resp_t)))
-	elif _resp_t >= 0.0:
-		_resp_t = -1.0
-		_ovl_set("death", "")
+	else:
+		_nomate_t = 0.0
+		if _resp_t >= 0.0:
+			_resp_t = -1.0
+			_ovl_set("death", "")
 	if is_client():
 		_cstat_t += delta
 		if _cstat_t >= 1.0:
@@ -1349,38 +1366,63 @@ func _respawn_now() -> void:
 	_resp_t = -1.0
 	if at == Vector3.INF or p == null or not p.dead:
 		return
+	if Game.main:
+		Game.main._thermal_off()
 	p.respawn(at)
+	var w: Weapons = p.weapons
+	w.reload_stage = 0
+	w.heat = 0.0
+	w.kick = 0.0
+	w.sway = Vector2.ZERO
+	p.in_ads = false
+	p.t_ads = false
 	_ovl_set("death", "")
 	if Game.hud:
 		Game.hud.show_message("Вы возвращены в бой рядом с товарищем", 3.0)
 	_log("возрождение у товарища: %s" % str(at))
 
 
-## Безопасная точка возрождения у живого товарища: без стен между ними, есть земля, голова свободна.
+## Безопасная точка возрождения у живого товарища. База — реальная позиция товарища (или выход из его машины);
+## кандидаты: точка позади него (alive_mate_pos), затем кольца вокруг. Для каждого: луч от товарища без стен,
+## земля внизу, капсула игрока свободна. Запасной вариант — позиция самого товарища.
 func _respawn_point() -> Vector3:
-	var a := alive_mate_pos()
-	if a == Vector3.INF:
-		return a
+	var base := Vector3.INF
+	for id in avatars:
+		var av: Variant = avatars[id]
+		if is_instance_valid(av) and not av.dead and av._got:
+			base = (av.vehicle as Vehicle).exit_point() if (av.vehicle and is_instance_valid(av.vehicle)) else (av._to as Vector3)
+			break
+	if base == Vector3.INF:
+		return base
 	var space := Game.player.get_world_3d().direct_space_state
-	var cands: Array[Vector3] = [Vector3.ZERO]
-	for r in [1.6, 2.6]:
+	var cands: Array[Vector3] = []
+	var back := alive_mate_pos()
+	if back != Vector3.INF:
+		cands.append(back - base)
+	for r in [1.4, 2.4, 3.4]:
 		for k in 8:
 			var ang := TAU * k / 8.0
 			cands.append(Vector3(cos(ang), 0.0, sin(ang)) * r)
-	var eye := a + Vector3(0, 1.2, 0)
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.34
+	cap.height = 1.7
+	var eye := base + Vector3(0, 1.2, 0)
 	for c in cands:
-		var q := PhysicsRayQueryParameters3D.create(eye, a + c + Vector3(0, 1.2, 0), Game.L_WORLD)
+		var q := PhysicsRayQueryParameters3D.create(eye, base + c + Vector3(0, 1.2, 0), Game.L_WORLD)
 		if not space.intersect_ray(q).is_empty():
 			continue
-		var g := PhysicsRayQueryParameters3D.create(a + c + Vector3(0, 1.5, 0), a + c - Vector3(0, 3.0, 0), Game.L_WORLD)
+		var g := PhysicsRayQueryParameters3D.create(base + c + Vector3(0, 1.2, 0), base + c - Vector3(0, 3.0, 0), Game.L_WORLD)
 		var h := space.intersect_ray(g)
 		if h.is_empty():
 			continue
-		var pt: Vector3 = (h.position as Vector3) + Vector3(0, 0.1, 0)
-		var u := PhysicsRayQueryParameters3D.create(pt + Vector3(0, 0.3, 0), pt + Vector3(0, 1.8, 0), Game.L_WORLD)
-		if space.intersect_ray(u).is_empty():
+		var pt: Vector3 = (h.position as Vector3) + Vector3(0, 0.05, 0)
+		var sq := PhysicsShapeQueryParameters3D.new()
+		sq.shape = cap
+		sq.transform = Transform3D(Basis.IDENTITY, pt + Vector3(0, 0.95, 0))
+		sq.collision_mask = Game.L_WORLD
+		if space.intersect_shape(sq, 1).is_empty():
 			return pt
-	return a
+	return base
 
 
 # ------------------------------------------------------------------ подсумки
@@ -1490,8 +1532,21 @@ func _evac_st(at: int, alive: int, t: int) -> void:
 
 @rpc("any_peer", "call_remote", "reliable")
 func _c_stats(a: Array) -> void:
-	if is_host() and a.size() == 4:
-		_team[multiplayer.get_remote_sender_id()] = [int(a[0]), int(a[1]), int(a[2]), int(a[3])]
+	var id := multiplayer.get_remote_sender_id()
+	if not is_host() or not players.has(id) or a.size() != 4:
+		return
+	for v in a:
+		if not (v is int):
+			return
+	_team[id] = [int(a[0]), int(a[1]), int(a[2]), int(a[3])]
+
+
+## Хост просит клиентов прислать итоговую статистику перед итогами.
+@rpc("authority", "call_remote", "reliable")
+func _s_req_stats() -> void:
+	if in_match:
+		var s: Dictionary = Game.stats
+		_c_stats.rpc_id(1, [int(s.kills), int(s.headshots), int(s.shots), int(s.hits)])
 
 
 ## Хост: итоги всех бойцов — [[имя, убито, в голову, выстрелов, попаданий], ...] (свои цифры берутся из Game.stats).
@@ -1504,6 +1559,10 @@ func _team_report() -> Array:
 			continue
 		var t: Array = _team.get(id, [0, 0, 0, 0])
 		out.append([String(players[id].get("name", "Игрок")), t[0], t[1], t[2], t[3]])
+	for id in _left_names:
+		if not players.has(id):
+			var t2: Array = _team.get(id, [0, 0, 0, 0])
+			out.append([String(_left_names[id]) + " (вышел)", t2[0], t2[1], t2[2], t2[3]])
 	return out
 
 
