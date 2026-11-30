@@ -5,6 +5,10 @@ extends RigidBody3D
 var fuse := 3.2
 ## Сеть: кто бросил (peer id; 0 — одиночка). Своя граната ранит себя, граната товарища — нет (огонь по своим выкл.).
 var owner_peer := 0
+## Сеть: номер гранаты (одинаковый у всех копий; 0 — одиночка). Взрыв решает хост: у него граната настоящая
+## и шлёт событие с точкой взрыва (Net.grenade_boom), копия у клиента (net_visual) только летит и взрывается по событию.
+var gid := 0
+var net_visual := false
 
 
 func _ready() -> void:
@@ -34,11 +38,20 @@ func _ready() -> void:
 	contact_monitor = true
 	max_contacts_reported = 1
 	body_entered.connect(_bounce)
+	if gid != 0:
+		Net.grenades[gid] = self
+		tree_exiting.connect(func(): if Net.grenades.get(gid) == self: Net.grenades.erase(gid))
 
 
 func _physics_process(delta: float) -> void:
 	fuse -= delta
+	if net_visual:
+		if fuse <= -4.0:
+			queue_free()  # событие взрыва так и не пришло (хост вышел) — просто убрать
+		return
 	if fuse <= 0.0:
+		if gid != 0 and Net.is_host():
+			Net.grenade_boom(gid, global_position, owner_peer)
 		Game.fx.explosion(global_position, 10.0, 180.0, owner_peer)
 		queue_free()
 
