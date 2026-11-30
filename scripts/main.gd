@@ -57,6 +57,12 @@ func _ready() -> void:
 	menu.set_briefing(level.briefing())
 	if "--bake" in args:
 		level.bake_map_image()
+		await level.bake_light_maps()
+		get_tree().quit()
+		return
+	if "--bakelight" in args:
+		# только карты света/цвета рельефа (навигацию и кэш рельефа не трогает): -- --bakelight [--tintonly]
+		await level.bake_light_maps("--tintonly" in args)
 		get_tree().quit()
 		return
 	if "--navsplit" in args:

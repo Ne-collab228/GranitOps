@@ -114,18 +114,18 @@ func _terrain_tex() -> Dictionary:
 
 ## Вечер: тёплое низкое солнце, холодные тени, заметная воздушная перспектива (горы вдали).
 func _tune_environment() -> void:
-	env.tonemap_exposure = 1.06
-	env.adjustment_contrast = 1.17
-	env.adjustment_saturation = 1.12
-	env.ambient_light_color = Color(0.58, 0.64, 0.76)
+	env.tonemap_exposure = 1.08
+	env.adjustment_contrast = 1.05
+	env.adjustment_saturation = 1.08
+	env.ambient_light_color = Color(0.6, 0.66, 0.76)
 	env.ambient_light_sky_contribution = 0.6
-	env.ambient_light_energy = 0.95
+	env.ambient_light_energy = 1.3
 	env.fog_light_color = Color(0.74, 0.74, 0.76)
-	env.fog_density = 0.0006
-	env.fog_aerial_perspective = 0.5
-	env.fog_sun_scatter = 0.3
-	sun.light_color = Color(1.0, 0.86, 0.66)
-	sun.light_energy = 1.45
+	env.fog_density = 0.0005
+	env.fog_aerial_perspective = 0.6
+	env.fog_sun_scatter = 0.25
+	sun.light_color = Color(1.0, 0.87, 0.7)
+	sun.light_energy = 1.4
 
 
 # ------------------------------------------------------------------ рельеф

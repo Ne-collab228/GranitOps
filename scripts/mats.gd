@@ -59,14 +59,22 @@ const ARR_LAYERS := ["concrete_wall_003", "concrete_floor_worn_001", "worn_crack
 	"green_metal_rust", "rock_boulder_dry", "bark_brown_02", "white"]
 const ARR_SHADER := """
 shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
+render_mode blend_mix, depth_draw_opaque, cull_back;
 uniform sampler2DArray tex_diff : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2DArray tex_arm : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2DArray tex_nor : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform float use_normal = 1.0;
+// мягкий свет без новых выборок текстур: полусфера (холодное небо сверху, тёплая земля снизу) подсвечивает
+// теневую сторону, лёгкий rim по краю силуэта; hemi = 0 — выключено (тепловизор)
+uniform float hemi = 1.0;
+uniform vec3 sky_tint = vec3(0.50, 0.62, 0.86);
+uniform vec3 gnd_tint = vec3(0.62, 0.50, 0.36);
+uniform float wrap = 0.28;
 varying flat float layer;
+varying float up;
 void vertex() {
 	layer = UV2.x;
+	up = (MODEL_MATRIX * vec4(NORMAL, 0.0)).y;
 	// цвет вершин хранится в sRGB (точность тёмных оттенков) — в линейный
 	vec3 c = COLOR.rgb;
 	COLOR.rgb = mix(pow((c + vec3(0.055)) * (1.0 / 1.055), vec3(2.4)), c * (1.0 / 12.92), lessThan(c, vec3(0.04045)));
@@ -81,6 +89,21 @@ void fragment() {
 	if (use_normal > 0.5) {
 		NORMAL_MAP = texture(tex_nor, uvw).rgb;
 	}
+	float h = clamp(up * 0.5 + 0.5, 0.0, 1.0);
+	float rim = 1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0);
+	rim *= rim;
+	EMISSION = hemi * (ALBEDO * orm.r * mix(gnd_tint, sky_tint, h) * 0.16 * (1.0 - METALLIC * 0.7) + sky_tint * rim * rim * 0.05 * h);
+}
+// диффузия с заворотом: терминатор мягкий, на освещённой стороне яркость как у ламберта
+void light() {
+	float nl = dot(NORMAL, LIGHT);
+	float d = clamp((nl + wrap) / (1.0 + wrap), 0.0, 1.0);
+	DIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * d * (1.0 / PI);
+	// дешёвый блик Блинна (металл, мокрая краска); у шероховатых поверхностей почти ноль
+	vec3 hv = normalize(LIGHT + VIEW + vec3(1e-4));
+	float sh = mix(6.0, 90.0, 1.0 - ROUGHNESS);
+	float sp = pow(clamp(dot(NORMAL, hv), 0.0, 1.0), sh) * (1.0 - ROUGHNESS) * clamp(nl, 0.0, 1.0);
+	SPECULAR_LIGHT += LIGHT_COLOR * ATTENUATION * sp * mix(vec3(0.04), ALBEDO, METALLIC) * 2.0;
 }
 """
 static var _arr_mat: ShaderMaterial
@@ -111,6 +134,7 @@ static func array_material() -> ShaderMaterial:
 		_arr_mat.set_shader_parameter("tex_arm", load("res://assets/tex_arr/geo_arm.jpg"))
 		_arr_mat.set_shader_parameter("tex_nor", load("res://assets/tex_arr/geo_nor.jpg"))
 		_arr_mat.set_shader_parameter("use_normal", 1.0 if normals_on else 0.0)
+		_arr_mat.set_shader_parameter("hemi", 0.0 if thermal_on else 1.0)
 	return _arr_mat
 
 
@@ -290,6 +314,8 @@ static var thermal_on := false
 ## Тепловизор: живые солдаты светятся, убитые чуть тёплые.
 static func set_thermal(on: bool) -> void:
 	thermal_on = on
+	if _arr_mat:
+		_arr_mat.set_shader_parameter("hemi", 0.0 if on else 1.0)
 	for k in _cache:
 		if String(k).begins_with("sol_"):
 			var m := _cache[k] as StandardMaterial3D

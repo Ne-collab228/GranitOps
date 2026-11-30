@@ -473,9 +473,48 @@ func far_step() -> int:
 	return 2 if chunk % 2 == 0 else 3
 
 
+## Запечённые карты рельефа (LightBake): свет (тень солнца + AO) и макро-цвет для «Низкого». null — карты нет (старый кэш).
+var light_tex: Texture2D
+var tint_tex: Texture2D
+var _terrain_shaders := {}
+
+
+func _load_baked_map(path: String) -> Texture2D:
+	if ResourceLoader.exists(path):
+		return load(path) as Texture2D
+	return null
+
+
+## Вариант шейдера рельефа: LIGHTMAP — запечённая тень/AO, LOW — макро-цвет из текстуры (1–3 выборки вместо ~12).
+func _terrain_shader(low: bool) -> Shader:
+	var key := "%d%d" % [1 if light_tex else 0, 1 if (low and tint_tex) else 0]
+	if not _terrain_shaders.has(key):
+		var base: Shader = load("res://scripts/terrain.gdshader")
+		var defs := ""
+		if light_tex:
+			defs += "#define LIGHTMAP\n"
+		if low and tint_tex:
+			defs += "#define LOW\n"
+		if defs == "":
+			_terrain_shaders[key] = base
+		else:
+			var sh := Shader.new()
+			sh.code = base.code.replace("shader_type spatial;", "shader_type spatial;\n" + defs)
+			_terrain_shaders[key] = sh
+	return _terrain_shaders[key]
+
+
 func _make_terrain_mat() -> void:
 	terrain_mat = ShaderMaterial.new()
-	terrain_mat.shader = load("res://scripts/terrain.gdshader")
+	light_tex = _load_baked_map(LightBake.light_path(map_key))
+	tint_tex = _load_baked_map(LightBake.tint_path(map_key))
+	var mh := map_half()
+	terrain_mat.set_shader_parameter("lm_xf", Vector3(-mh, -mh, 0.5 / mh))
+	if light_tex:
+		terrain_mat.set_shader_parameter("lightmap", light_tex)
+	if tint_tex:
+		terrain_mat.set_shader_parameter("tint_map", tint_tex)
+	terrain_mat.shader = _terrain_shader(int(Settings.data.quality) == 0)
 	var tt := _terrain_tex()
 	terrain_mat.set_shader_parameter("tex_a", load("res://assets/tex/%s_diff.jpg" % tt.a))
 	terrain_mat.set_shader_parameter("tex_b", load("res://assets/tex/%s_diff.jpg" % tt.b))
@@ -879,22 +918,24 @@ func _setup_environment() -> void:
 	env.sky = sky
 	env.background_energy_multiplier = 1.9
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_color = Color(0.66, 0.62, 0.56)
-	env.ambient_light_sky_contribution = 0.55
-	env.ambient_light_energy = 0.95
+	# ambient: холодный от неба сверху, тёплый от земли снизу (радиация неба по нормали) + общий мягкий подъём теней
+	env.ambient_light_color = Color(0.66, 0.64, 0.6)
+	env.ambient_light_sky_contribution = 0.5
+	env.ambient_light_energy = 1.25
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_AGX
 	env.tonemap_exposure = 1.0
 	env.fog_enabled = true
 	env.fog_light_color = Color(0.69, 0.73, 0.81)
 	env.fog_light_energy = 1.0
-	# лёгкая дымка: сильный туман «съедал» противников на дальних дистанциях
-	env.fog_density = 0.0005
+	# лёгкая дымка, плавно растёт от камеры (экспонента); цвет — из неба по направлению взгляда (aerial_perspective),
+	# небо у горизонта чуть окрашено туманом — стыка «стеной» нет; сильный туман «съедал» противников вдали
+	env.fog_density = 0.00045
 	env.fog_sun_scatter = 0.1
-	env.fog_aerial_perspective = 0.12
-	env.fog_sky_affect = 0.0
+	env.fog_aerial_perspective = 0.5
+	env.fog_sky_affect = 0.25
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.09
+	env.adjustment_contrast = 1.04
 	env.adjustment_saturation = 1.05
 	var we := WorldEnvironment.new()
 	we.environment = env
@@ -924,9 +965,9 @@ func apply_quality() -> void:
 		DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if sh >= 2 else DirectionalLight3D.SHADOW_ORTHOGONAL)
 	sun.directional_shadow_blend_splits = sh >= 4
 	env.glow_enabled = bool(d.glow)
-	env.glow_intensity = 0.5
-	env.glow_bloom = 0.04
-	env.glow_hdr_threshold = 1.1
+	env.glow_intensity = 0.4
+	env.glow_bloom = 0.02
+	env.glow_hdr_threshold = 1.25
 	env.ssao_enabled = bool(d.ssao) and Settings.is_rd
 	env.ssao_radius = 1.2
 	env.ssao_intensity = 1.6
@@ -934,6 +975,12 @@ func apply_quality() -> void:
 	if terrain_mat:
 		terrain_mat.set_shader_parameter("use_normal", 1.0 if d.normal_maps else 0.0)
 		terrain_mat.set_shader_parameter("use_far", 1.0 if int(d.quality) >= 1 else 0.0)
+		var tsh := _terrain_shader(int(d.quality) == 0)
+		if terrain_mat.shader != tsh:
+			terrain_mat.shader = tsh
+		# запечённая тень солнца подменяет динамическую за границей теней (0.7..1.0 дальности теней)
+		var sd := Settings.shadow_distance() if sh > 0 else 0.0
+		terrain_mat.set_shader_parameter("shadow_fade", Vector2(sd * 0.8, maxf(sd, 0.01)))
 	Mats.apply_quality()
 	var veg: int = int(d.veg)
 	for v in veg_nodes:
@@ -1660,6 +1707,8 @@ var grove_share := 0.3
 var tree_density := 0.8
 ## Выше этой отметки деревья не растут (граница леса).
 var tree_max_h := 40.0
+## Деревья для запекания света (LightBake): [позиция основания, высота центра кроны, полуширина, полувысота, непрозрачность].
+var tree_spots: Array = []
 var veg_cell_grass := 22.0
 var veg_cell_tree := 45.0
 
@@ -1869,6 +1918,15 @@ func _build_veg_trees() -> void:
 				cols.append(_veg_tint(vr, 0.08))
 			var near := Veg.tree(String(kind), 0)
 			var far := Veg.tree(String(kind), 1)
+			var dd: Dictionary = Veg.D.DATA[String(kind)]
+			for xf in xfs:
+				var t3: Transform3D = xf
+				var ssx := t3.basis.x.length()
+				var ssy := t3.basis.y.length()
+				var c0: float = dd.crown_y0
+				var c1: float = dd.crown_y1
+				tree_spots.append([t3.origin, t3.origin.y + lerpf(c0, c1, 0.55) * ssy, float(dd.radius) * 0.8 * ssx,
+					maxf((c1 - c0) * 0.5 * ssy, 0.5), 0.07 if String(kind) == "dead" else 0.32])
 			var d_near := minf(float(near.vis_end), 65.0)
 			_veg_mm(near, xfs, cols, d_near, 0.0, true, 0)
 			_veg_mm(far, xfs, cols, 260.0, d_near, false, 0)
@@ -2487,6 +2545,11 @@ func bake_map_image() -> void:
 	var err := ResourceSaver.save(tex, map_tex_path(map_key))
 	print("карта %s: %dx%d, коробок построек %d, сохранение=%d, %d мс" % [map_key, T, T, boxes, err, Time.get_ticks_msec() - t0])
 	img.save_png("user://map_%s.png" % map_key)
+
+
+## Запекает карты света и макро-цвета рельефа (assets/maps/<карта>_light.png, _tint.png). Вызывается из --bake / --bakelight.
+func bake_light_maps(only_tint := false) -> void:
+	await LightBake.run(self, only_tint)
 
 
 # ------------------------------------------------------------------ тепловизор

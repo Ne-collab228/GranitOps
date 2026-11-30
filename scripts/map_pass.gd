@@ -101,17 +101,17 @@ func _terrain_tex() -> Dictionary:
 ## Холодный горный воздух: синеватая дымка, заметная перспектива, низкое солнце.
 func _tune_environment() -> void:
 	env.tonemap_exposure = 1.05
-	env.adjustment_contrast = 1.22
-	env.adjustment_saturation = 1.1
-	env.ambient_light_color = Color(0.56, 0.64, 0.8)
+	env.adjustment_contrast = 1.06
+	env.adjustment_saturation = 1.08
+	env.ambient_light_color = Color(0.58, 0.66, 0.8)
 	env.ambient_light_sky_contribution = 0.6
-	env.ambient_light_energy = 0.92
-	env.fog_light_color = Color(0.6, 0.69, 0.84)
-	env.fog_density = 0.00085
-	env.fog_aerial_perspective = 0.6
-	env.fog_sun_scatter = 0.3
-	sun.light_color = Color(1.0, 0.88, 0.7)
-	sun.light_energy = 1.5
+	env.ambient_light_energy = 1.25
+	env.fog_light_color = Color(0.62, 0.7, 0.84)
+	env.fog_density = 0.0007
+	env.fog_aerial_perspective = 0.65
+	env.fog_sun_scatter = 0.25
+	sun.light_color = Color(1.0, 0.89, 0.73)
+	sun.light_energy = 1.45
 
 
 # ------------------------------------------------------------------ рельеф
