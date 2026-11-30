@@ -356,8 +356,8 @@ func _think_combat(dt: float) -> void:
 			cover_try_t -= dt
 			if cover_try_t <= 0.0:
 				cover_try_t = randf_range(2.0, 4.5)
-				if suppress_t > 0.0 or randf() < 0.65:
-					_pick_cover()
+				if (suppress_t > 0.0 or randf() < 0.65) and _pick_cover() == 1:
+					cover_try_t = randf_range(0.5, 1.0)
 	else:
 		see_time = 0.0
 		var hidden := _at_cover() and not peeking
@@ -378,7 +378,8 @@ func _think_combat(dt: float) -> void:
 				cover_try_t -= dt
 				if cover_try_t <= 0.0:
 					cover_try_t = randf_range(2.0, 4.5)
-					_pick_cover()
+					if _pick_cover() == 1:
+						cover_try_t = randf_range(0.5, 1.0)
 		if lost_time > 30.0:
 			_calm()
 			return
@@ -395,7 +396,9 @@ func _think_combat(dt: float) -> void:
 		want_crouch = suppress_t > 0.0 and path.is_empty() and kind != 2
 
 
-func _pick_cover() -> void:
+## 0 — подходящего укрытия нет (или до него не дойти), 1 — путь не получен (лимит запросов, пауза) — повторить скоро,
+## 2 — бот идёт в укрытие.
+func _pick_cover() -> int:
 	var pts: PackedVector3Array = Game.level.cover_points
 	var p: Player = Game.player
 	var eye: Vector3 = p.aim_point()
@@ -424,12 +427,22 @@ func _pick_cover() -> void:
 		if score > best_score:
 			best = i
 			best_score = score
-	if best >= 0 and _go(pts[best], 4.4):
-		Game.pushers.erase(self)
-		cover_i = best
-		Game.level.cover_claims[best] = true
-		peeking = false
-		cover_t = 0.8
+	if best < 0:
+		return 0
+	if not _go(pts[best], 4.4):
+		# быстрый повтор — только если упёрлись в лимит запросов за кадр (не в паузу после неудачи/недостижимость)
+		return 1 if _go_cool <= 0.0 else 0
+	# путь к ближайшей достижимой точке (укрытие за обрывом/стеной с долгим обходом) — не укрытие
+	var end := path[path.size() - 1]
+	if Vector2(end.x - pts[best].x, end.z - pts[best].z).length() > 1.5 or absf(end.y - pts[best].y) > 1.5:
+		path = PackedVector3Array()
+		return 0
+	Game.pushers.erase(self)
+	cover_i = best
+	Game.level.cover_claims[best] = true
+	peeking = false
+	cover_t = 0.8
+	return 2
 
 
 ## Запросы пути — главный пожиратель процессора в бою (замер 2.0: до 13 мс/кадр на ПК, одиночный запрос 7–25 мс,

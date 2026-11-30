@@ -571,9 +571,12 @@ func _draw_hud(c: Control, p: Player) -> void:
 		if prompt_progress > 0.0:
 			ub.draw_rect(Rect2(ctr.x - 90.0, sz.y * 0.64 + 12.0, 180.0, 6.0), Color(0, 0, 0, 0.5))
 			ub.draw_rect(Rect2(ctr.x - 90.0, sz.y * 0.64 + 12.0, 180.0 * prompt_progress, 6.0), sand)
-	if message_t > 0.0:
-		# прозрачность ступеньками: надпись в неподвижном слое перезаписывается только при смене ступеньки
-		var mc2 := Color(1, 0.93, 0.7, snappedf(clampf(message_t, 0.0, 1.0), 0.125))
+	if message_t > 0.02:
+		# в неподвижном слое прозрачность ступеньками (перезапись только при смене ступеньки), иначе плавно
+		var ma := clampf(message_t, 0.0, 1.0)
+		if not UiBatch.no_static:
+			ma = maxf(snappedf(ma, 0.125), 0.125)
+		var mc2 := Color(1, 0.93, 0.7, ma)
 		text(c, Vector2(ctr.x - 400.0, 128.0), message, 20, mc2, HORIZONTAL_ALIGNMENT_CENTER, 800.0)
 	if Settings.data.show_fps:
 		text(c, Vector2(22, sz.y - 14.0), "%d FPS · %d%%" % [Engine.get_frames_per_second(), int(Settings.dyn_scale * 100.0)], 12, white)

@@ -152,6 +152,9 @@ func display_name() -> String:
 
 ## Стоянка: физика выключена (бесплатно), пока никто не сел и ничто не толкнуло.
 func _park(on: bool) -> void:
+	# у стоящей машины колёса не крутятся — цельный меш с впаянными колёсами годится ближе (у стоянок техники
+	# отдельные колёса давали до 76 вызовов отрисовки в одном виде)
+	_set_lod(PARK_LOD_DIST if on else LOD_DIST)
 	if on:
 		freeze_mode = RigidBody3D.FREEZE_MODE_STATIC
 		freeze = true
@@ -161,6 +164,17 @@ func _park(on: bool) -> void:
 		freeze = false
 		_kin = false
 		sleeping = false
+
+
+const PARK_LOD_DIST := 20.0
+
+
+func _set_lod(d: float) -> void:
+	for g in _near:
+		if is_instance_valid(g) and g.visibility_range_end > 0.0:
+			g.visibility_range_end = d
+	if is_instance_valid(_far_mi) and _far_mi.visibility_range_begin > 0.0:
+		_far_mi.visibility_range_begin = d
 
 
 func enter(p: Player) -> void:
@@ -478,6 +492,7 @@ func _ai(delta: float) -> void:
 	if want_kin != _kin or (not _kin and freeze):
 		var was_kin := _kin
 		_kin = want_kin
+		_set_lod(LOD_DIST)
 		if _kin:
 			freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
 			freeze = true
