@@ -5,7 +5,6 @@ extends Node
 
 const PORT := 24681
 const MAGIC := "GRANIT"
-const VERSION := "2.2"
 const TTL := 4.0
 const BEACON_EVERY := 1.0
 
@@ -18,12 +17,22 @@ var _beat := 0.0
 var _id := str(randi() % 1000000)
 
 
+## Версия игры из настроек проекта (та же, что проверяет Net при входе).
+static func game_version() -> String:
+	return str(ProjectSettings.get_setting("application/config/version", "?"))
+
+
 ## Частные IPv4-адреса этого устройства (192.168.x.x, 10.x.x.x, 172.16-31.x.x) — показывать хосту.
 static func my_addresses() -> PackedStringArray:
 	var out := PackedStringArray()
 	for ip in IP.get_local_addresses():
 		if _is_private(str(ip)) and not out.has(str(ip)):
 			out.append(str(ip))
+	if out.is_empty():  # нестандартная подсеть — показать любые обычные IPv4, кроме loopback и link-local
+		for ip in IP.get_local_addresses():
+			var t := str(ip)
+			if t.count(".") == 3 and not t.begins_with("127.") and not t.begins_with("169.254.") and not t.begins_with("0.") and not out.has(t):
+				out.append(t)
 	return out
 
 
@@ -55,7 +64,7 @@ func start_beacon(info: Callable) -> void:
 	stop_beacon()
 	_info = info
 	_tx = PacketPeerUDP.new()
-	_tx.set_broadcast_enabled(true)
+	_tx.set_broadcast_enabled(true)  # без этого отправка на 255.255.255.255 / x.x.x.255 запрещена
 	_beat = BEACON_EVERY  # первый маяк сразу
 
 
@@ -95,8 +104,9 @@ func _process(delta: float) -> void:
 			_send()
 	if _rx:
 		while _rx.get_available_packet_count() > 0:
+			var pkt := _rx.get_packet()  # IP относится к последнему прочитанному пакету — читать после get_packet()
 			var ip := _rx.get_packet_ip()
-			_parse(_rx.get_packet().get_string_from_utf8(), ip)
+			_parse(pkt.get_string_from_utf8(), ip)
 		var now := Time.get_ticks_msec() / 1000.0
 		for k in games.keys():
 			if now - float(games[k].t) > TTL:
@@ -106,7 +116,7 @@ func _process(delta: float) -> void:
 func _send() -> void:
 	var d: Dictionary = _info.call()
 	var pname := str(d.get("name", "Игрок")).replace("|", " ")
-	var msg := "%s|%s|%s|%s|%d|%d|%d" % [MAGIC, VERSION, _id, pname, int(d.get("map", 0)), int(d.get("count", 1)), int(d.get("port", 24680))]
+	var msg := "%s|%s|%s|%s|%d|%d|%d" % [MAGIC, game_version(), _id, pname, int(d.get("map", 0)), int(d.get("count", 1)), int(d.get("port", 24680))]
 	var bytes := msg.to_utf8_buffer()
 	for t in beacon_targets():
 		_tx.set_dest_address(t, PORT)
@@ -123,4 +133,4 @@ func _parse(s: String, ip: String) -> void:
 		games[key].t = now  # тот же хост уже виден по настоящему адресу
 		return
 	games[key] = {"ip": ip, "name": f[3], "map": int(f[4]), "count": int(f[5]), "port": int(f[6]),
-		"ver_ok": f[1] == VERSION, "t": now}
+		"ver_ok": f[1] == game_version(), "t": now}

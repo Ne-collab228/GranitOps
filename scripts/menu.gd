@@ -26,7 +26,6 @@ var map_cards: Array = []
 
 # --- сетевая игра
 var lobby: LobbyUI
-var loaded_map := 0  # карта, под которую построена текущая сцена
 
 
 func _ready() -> void:
@@ -36,7 +35,6 @@ func _ready() -> void:
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.theme = _theme()
 	add_child(root)
-	loaded_map = clampi(int(Settings.data.map), 0, Level.MAPS.size() - 1)
 	# вернулись в меню (не старт матча) — сетевую сессию закрыть
 	if Net.online and not Game.autostart:
 		Net.leave()
