@@ -59,6 +59,14 @@ func _ready() -> void:
 		level.bake_map_image()
 		get_tree().quit()
 		return
+	if "--navsplit" in args:
+		# -- --navsplit --map=N: старые куски навигации разрезаны и пересохранены в Level._setup_navigation
+		get_tree().quit()
+		return
+	if "--navbench" in args:
+		await level.nav_bench()
+		get_tree().quit()
+		return
 	Game.fx = Fx.new()
 	world.add_child(Game.fx)
 	Game.ballistics = Ballistics.new()
@@ -1191,6 +1199,11 @@ func _bench() -> void:
 		return
 	if "--noshadow" in OS.get_cmdline_user_args():
 		level.sun.shadow_enabled = false
+	for a in OS.get_cmdline_user_args():
+		# --lod=N — принудительный порог LOD (проверка, работает ли LOD мешей в этом рендере)
+		if a.begins_with("--lod="):
+			get_viewport().mesh_lod_threshold = float(a.substr(6))
+			print("BENCH порог LOD = ", get_viewport().mesh_lod_threshold)
 	if "--nohud" in OS.get_cmdline_user_args():
 		hud.visible = false
 	for a in OS.get_cmdline_user_args():
@@ -1200,8 +1213,11 @@ func _bench() -> void:
 				var nd = hud.get(part)
 				if nd is CanvasItem:
 					(nd as CanvasItem).visible = false
+	# бессмертие сразу: с --only первая точка может оказаться среди врагов (игрок погибал до замера)
+	p.hp = 100000.0
 	for v in views:
 		var at: Vector3 = v[1]
+		p.hp = 100000.0
 		p.global_position = _test_hop(at)
 		p.velocity = Vector3.ZERO
 		_aim(p, v[2] + Vector3(0, level.ground(v[2].x, v[2].z), 0))
@@ -1222,10 +1238,71 @@ func _bench() -> void:
 			print("UI атлас=", UiBatch.atlas != null, " msdf=", UiBatch.is_msdf(hud.font), " шрифт=", hud.font)
 		if "--drawdump" in OS.get_cmdline_user_args():
 			draw_dump(v[0])
+		if "--trisplit" in OS.get_cmdline_user_args():
+			await _tri_split(v[0], at, v[2])
 		td += int(d / 20.0)
 		tp += int(pr / 20000.0)
 	print("BENCH ИТОГО (среднее)          draw=%4d prim=%4dk" % [td / views.size(), tp / views.size()])
 	get_tree().quit()
+
+
+## -- --bench --trisplit: откуда треугольники. Каждая группа геометрии (как в --drawdump) по очереди скрывается,
+## разница счётчика движка (вместе с тенями и LOD) — её настоящая цена в этом виде. Плюс цена теней.
+func _tri_split(tag: String, at: Vector3, look: Vector3) -> void:
+	var p: Player = Game.player
+	var prims := func() -> float:
+		var s0 := 0.0
+		for i in 4:
+			p.hp = 100000.0
+			p.global_position = _test_hop(at)
+			_aim(p, look + Vector3(0, level.ground(look.x, look.z), 0))
+			await get_tree().process_frame
+			if i >= 2:
+				s0 += Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)
+		return s0 / 2.0
+	var base: float = await prims.call()
+	var groups := {}
+	var stack: Array[Node] = [world]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		for ch in n.get_children():
+			stack.append(ch)
+		if n is GeometryInstance3D and (n as GeometryInstance3D).visible:
+			var psc: Script = n.get_parent().get_script()
+			var key := String(n.name).rstrip("0123456789_@").left(20) + " <" + (psc.resource_path.get_file() if psc else String(n.get_parent().name).rstrip("0123456789_@").left(14)) + ">"
+			if String(n.name).begins_with("@"):
+				# безымянные: различаем по текстуре/шейдеру первого материала и режиму тени
+				var gi := n as GeometryInstance3D
+				var m0: Material = gi.material_override
+				var msh: Mesh = (gi as MeshInstance3D).mesh if gi is MeshInstance3D else ((gi as MultiMeshInstance3D).multimesh.mesh if gi is MultiMeshInstance3D and (gi as MultiMeshInstance3D).multimesh else null)
+				if m0 == null and msh and msh.get_surface_count() > 0:
+					m0 = msh.surface_get_material(0)
+				var tx := "?"
+				if m0 is BaseMaterial3D and (m0 as BaseMaterial3D).albedo_texture:
+					tx = (m0 as BaseMaterial3D).albedo_texture.resource_path.get_file().left(16)
+				elif m0 is ShaderMaterial:
+					tx = "sh:" + (m0 as ShaderMaterial).shader.resource_path.get_file().left(12)
+				key += " [%s%s]" % [tx, " тень" if gi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY else ""]
+			if not groups.has(key):
+				groups[key] = []
+			(groups[key] as Array).append(n)
+	var res := []
+	for k in groups:
+		for g in groups[k]:
+			(g as GeometryInstance3D).visible = false
+		var v: float = await prims.call()
+		for g in groups[k]:
+			(g as GeometryInstance3D).visible = true
+		if base - v > 2000.0:
+			res.append([k, base - v, (groups[k] as Array).size()])
+	res.sort_custom(func(a, b): return a[1] > b[1])
+	var sh := level.sun.shadow_enabled
+	level.sun.shadow_enabled = false
+	var nos: float = await prims.call()
+	level.sun.shadow_enabled = sh
+	print("TRISPLIT %s: всего %dk, тени %dk" % [tag, int(base / 1000.0), int((base - nos) / 1000.0)])
+	for r in res.slice(0, 18):
+		print("  %-64s узлов=%4d  %6dk" % [r[0], r[2], int(r[1] / 1000.0)])
 
 
 # ------------------------------------------------------------------ тест утечки памяти (кнопка в настройках)

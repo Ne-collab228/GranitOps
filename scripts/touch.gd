@@ -217,6 +217,12 @@ var ub := UiBatch.new()
 
 
 func _draw() -> void:
+	var t0_ := Time.get_ticks_usec()
+	_draw_body()
+	Prof.add(Prof.TOUCH, Time.get_ticks_usec() - t0_)
+
+
+func _draw_body() -> void:
 	var p: Player = Game.player
 	if p == null or p.dead or not Game.playing:
 		return

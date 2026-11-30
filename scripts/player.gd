@@ -313,6 +313,12 @@ func _update_assist(delta: float) -> void:
 
 # ------------------------------------------------------------------ кадр
 func _process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_tick(delta)
+	Prof.add(Prof.PLY, Time.get_ticks_usec() - t0_)
+
+
+func _tick(delta: float) -> void:
 	if dead:
 		dead_t += delta
 		head.position.y = lerpf(head.position.y, 0.35, minf(1.0, delta * 3.0))

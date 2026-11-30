@@ -45,15 +45,20 @@ void fragment() {
 		vec3 far = texture(tex_a, UV * 0.13).rgb;
 		alb = mix(alb, mix(far, alb, 0.35), smoothstep(25.0, 110.0, dist));
 	}
-	// скала: на крутом склоне проекция сбоку (иначе текстура вытягивается), полосы слоёв по высоте
-	vec3 r = texture(tex_r, UV * 0.55).rgb;
-	if (slope > 0.22) {
-		vec2 uvs = vec2(wpos.x + wpos.z * 0.8, wpos.y) * tile * 0.55;
-		r = mix(r, texture(tex_r, uvs).rgb, smoothstep(0.22, 0.5, slope));
+	// скала — только там, где она есть (на ровной земле не тратим 2–3 выборки текстуры)
+	if (wr > 0.001) {
+		// скала: на крутом склоне проекция сбоку (иначе текстура вытягивается), полосы слоёв по высоте
+		vec3 r = texture(tex_r, UV * 0.55).rgb;
+		if (slope > 0.22) {
+			vec2 uvs = vec2(wpos.x + wpos.z * 0.8, wpos.y) * tile * 0.55;
+			r = mix(r, texture(tex_r, uvs).rgb, smoothstep(0.22, 0.5, slope));
+		}
+		if (strata > 0.0) {
+			float band = sin(wpos.y * 0.9 + m * 7.0) * 0.5 + 0.5;
+			r *= 1.0 - strata * (0.2 * band + 0.12 * smoothstep(0.55, 0.9, texture(macro, vec2(wpos.y * 0.021, (wpos.x + wpos.z) * 0.004)).r));
+		}
+		alb = mix(alb, r * rock_dark, wr);
 	}
-	float band = sin(wpos.y * 0.9 + m * 7.0) * 0.5 + 0.5;
-	r *= 1.0 - strata * (0.2 * band + 0.12 * smoothstep(0.55, 0.9, texture(macro, vec2(wpos.y * 0.021, (wpos.x + wpos.z) * 0.004)).r));
-	alb = mix(alb, r * rock_dark, wr);
 	alb = mix(vec3(dot(alb, vec3(0.3, 0.59, 0.11))), alb, 0.72) * tint;
 	float lum = dot(a, vec3(0.3, 0.59, 0.11));
 	// разводы тёплой и холодной земли
@@ -78,7 +83,7 @@ void fragment() {
 	alb *= 0.93 + 0.14 * texture(macro, wpos.xz * 0.19).r;
 	// зерно/камешки под ногами и мелкая текстура вблизи (до 40 м), тёмные осыпи на склонах
 	float near = 1.0 - smoothstep(12.0, 40.0, dist);
-	if (near > 0.01) {
+	if (near > 0.01 && use_far > 0.5) {
 		float dn = dot(texture(tex_a, UV * 4.3).rgb, vec3(0.3, 0.59, 0.11));
 		alb *= mix(1.0, 0.7 + 0.6 * dn / max(lum, 0.15), near * 0.5 * (1.0 - wr));
 		alb *= mix(1.0, 0.86 + 0.28 * texture(macro, wpos.xz * 1.7).r, near);

@@ -76,6 +76,12 @@ func _obj(id: String) -> Dictionary:
 
 
 func _process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_tick(delta)
+	Prof.add(Prof.MAP, Time.get_ticks_usec() - t0_)
+
+
+func _tick(delta: float) -> void:
 	if not Game.playing or finished:
 		return
 	var p: Player = Game.player

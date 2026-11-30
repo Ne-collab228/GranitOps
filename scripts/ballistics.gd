@@ -70,6 +70,12 @@ func fire(origin: Vector3, dir: Vector3, speed: float, dmg: float, shooter: Node
 
 
 func _physics_process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_step_all(delta)
+	Prof.add(Prof.BAL, Time.get_ticks_usec() - t0_)
+
+
+func _step_all(delta: float) -> void:
 	var i := bullets.size() - 1
 	while i >= 0:
 		var b := bullets[i]
