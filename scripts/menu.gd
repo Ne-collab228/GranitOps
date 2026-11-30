@@ -24,6 +24,10 @@ var loadout_label: Label
 var brief_label: Label
 var map_cards: Array = []
 
+# --- сетевая игра
+var lobby: LobbyUI
+var loaded_map := 0  # карта, под которую построена текущая сцена
+
 
 func _ready() -> void:
 	layer = 10
@@ -32,12 +36,19 @@ func _ready() -> void:
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.theme = _theme()
 	add_child(root)
+	loaded_map = clampi(int(Settings.data.map), 0, Level.MAPS.size() - 1)
+	# вернулись в меню (не старт матча) — сетевую сессию закрыть
+	if Net.online and not Game.autostart:
+		Net.leave()
 	_build_loading()
 	_build_main()
 	_build_settings_panel()
 	_build_arsenal()
 	_build_pause()
 	_build_debrief()
+	lobby = LobbyUI.new()
+	add_child(lobby)
+	lobby.build(self)
 	show_panel("loading")
 
 
@@ -102,6 +113,10 @@ func _button(text: String, cb: Callable, min_w := 300.0) -> Button:
 
 
 func show_panel(key: String) -> void:
+	if key == "main" and Engine.has_meta("lobby_notice"):
+		lobby.show_message(str(Engine.get_meta("lobby_notice")))
+		Engine.remove_meta("lobby_notice")
+		return
 	current = key
 	for k in panels:
 		(panels[k] as Control).visible = k == key
@@ -159,6 +174,7 @@ func _build_main() -> void:
 		Settings.save())
 	v.add_child(diff)
 	v.add_child(_button("ОРУЖЕЙНАЯ", open_arsenal))
+	v.add_child(_button("ИГРА С ДРУГОМ", func(): lobby.open_home()))
 	loadout_label = _label("", 13, Color(1, 1, 1, 0.6))
 	loadout_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	v.add_child(loadout_label)

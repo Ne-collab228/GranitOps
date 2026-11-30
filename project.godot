@@ -25,6 +25,7 @@ Settings="*res://scripts/settings.gd"
 Sfx="*res://scripts/sfx.gd"
 Game="*res://scripts/game.gd"
 Blackbox="*res://scripts/blackbox.gd"
+Net="*res://scripts/net.gd"
 
 [display]
 

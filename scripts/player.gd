@@ -206,7 +206,7 @@ func _take(action: String) -> bool:
 
 # ------------------------------------------------------------------ ввод
 func _unhandled_input(event: InputEvent) -> void:
-	if dead or not Game.playing:
+	if dead or not Game.playing or Game.ui_lock:
 		return
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		var k := 0.0022 * float(Settings.data.sens) * zoom_k()

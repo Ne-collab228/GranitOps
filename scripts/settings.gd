@@ -36,7 +36,7 @@ var data := {
 	"sens": 1.0, "ads_sens": 0.75, "invert_y": false, "gyro": false, "aim_assist": true,
 	"auto_fire": false, "left_fire": true, "toggle_ads": true, "vibration": true,
 	"fov": 75.0, "volume": 0.9, "difficulty": 1, "renderer": "auto",
-	"marks": true, "map": 0, "loadout": {}, "ver": 0, "thermal_bh": false,
+	"marks": true, "map": 0, "pname": "", "last_ip": "", "loadout": {}, "ver": 0, "thermal_bh": false,
 	# расположение сенсорных кнопок: id -> [x доля ширины, y доля высоты, масштаб]; "stick" — джойстик
 	"btn_layout": {}, "btn_alpha": 1.0,
 }

@@ -24,6 +24,8 @@ var leaktest := false
 ## Отладка: не обновлять скелеты солдат (тест утечки).
 var no_pose := false
 var playing := false
+## Меню поверх живого мира (пауза в сетевой игре): ввод игрока и сенсорных кнопок игнорируется.
+var ui_lock := false
 var pickups: Array = []
 
 var stats := {"shots": 0, "hits": 0, "kills": 0, "headshots": 0, "longest": 0.0, "damage": 0.0, "time": 0.0}
