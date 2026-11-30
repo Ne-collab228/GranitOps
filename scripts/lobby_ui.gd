@@ -24,6 +24,11 @@ var _conn_t := 0.0
 var _games_sig := ""
 var _addr_t := 0.0
 var _test := false
+var _wait_title: Label
+var _start_btn: Button
+var _hdr_host: Label
+var _hdr_wait: Label
+var _joined_map := ""
 
 
 func build(m: Menu) -> void:
@@ -139,17 +144,19 @@ func _build_host() -> void:
 	_addr_label = menu._label("", 40, Color.WHITE)
 	_addr_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	v.add_child(_addr_label)
-	var hint: Label = menu._label("Включите точку доступа на этом телефоне, друг подключается к ней по Wi-Fi.", 16, Color(1, 1, 1, 0.65))
+	var hint: Label = menu._label("Включите точку доступа на этом телефоне, друг подключается к ней по Wi-Fi.", 18, Color(1, 1, 1, 0.65))
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	v.add_child(hint)
-	v.add_child(menu._label("ИГРОКИ", 20, SAND))
+	_hdr_host = menu._label("ИГРОКИ", 20, SAND)
+	v.add_child(_hdr_host)
 	_players_host = menu._label("", 22)
 	_players_host.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	v.add_child(_players_host)
 	var hb := HBoxContainer.new()
 	hb.add_theme_constant_override("separation", 12)
 	v.add_child(hb)
-	hb.add_child(menu._button("НАЧАТЬ", _start_pressed, 340.0))
+	_start_btn = menu._button("НАЧАТЬ", _start_pressed, 340.0)
+	hb.add_child(_start_btn)
 	hb.add_child(menu._button("НАЗАД", back, 240.0))
 
 	var right := PanelContainer.new()
@@ -268,7 +275,11 @@ func _build_join() -> void:
 func _build_wait() -> void:
 	var v := _center_box("lobby_wait", 620)
 	v.add_child(_title("ЖДЁМ, КОГДА ХОСТ НАЧНЁТ"))
-	v.add_child(menu._label("ИГРОКИ", 20, SAND))
+	_wait_title = menu._label("", 20, Color(1, 1, 1, 0.65))
+	_wait_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	v.add_child(_wait_title)
+	_hdr_wait = menu._label("ИГРОКИ", 20, SAND)
+	v.add_child(_hdr_wait)
 	_players_wait = menu._label("", 24)
 	v.add_child(_players_wait)
 	v.add_child(menu._button("ВЫЙТИ", back))
@@ -328,6 +339,7 @@ func _start_pressed() -> void:
 
 
 func _connect_manual() -> void:
+	_joined_map = ""
 	var ip := _ip_edit.text.strip_edges()
 	if not ip.is_valid_ip_address():
 		_join_status.text = "Введите адрес вида 192.168.43.1"
@@ -355,6 +367,7 @@ func _join(ip: String, port: int) -> void:
 func _on_joined() -> void:
 	_connecting = false
 	disc.stop_listen()
+	_wait_title.text = ("Карта: " + _joined_map) if _joined_map != "" else ""
 	_refresh_players()
 	menu.show_panel("lobby_wait")
 
@@ -373,8 +386,13 @@ func _on_disconnected(reason: String) -> void:
 	disc.stop()
 	var text := "Связь потеряна: %s." % reason
 	if Game.playing and Game.main != null:
+		# посреди боя: ядро Net само закрывает миссию (Main.restart), меню покажет это сообщение.
+		# Подстраховка: если через полсекунды бой всё ещё идёт — закрываем сами.
 		Engine.set_meta("lobby_notice", text)
-		Game.main.restart(false)
+		var main: Node = Game.main
+		await get_tree().create_timer(0.5, true, false, true).timeout
+		if is_instance_valid(main) and Game.playing:
+			main.restart(false)
 	else:
 		show_message(text)
 
@@ -399,6 +417,9 @@ func _refresh_players() -> void:
 		lines.append("…")
 	var t := "\n".join(lines)
 	_players_host.text = t
+	var hdr := "ИГРОКИ (%d/%d)" % [Net.players.size(), 4]
+	_hdr_host.text = hdr
+	_hdr_wait.text = hdr
 	_players_wait.text = t
 
 
@@ -460,12 +481,56 @@ func _refresh_games() -> void:
 		var port: int = g.port
 		b.pressed.connect(func():
 			_ip_edit.text = ip
+			_joined_map = mname
 			_join(ip, port))
 		_games_box.add_child(b)
 
 
-# ------------------------------------------------------------------ автотест: -- --lobbytest=host|client
+# ------------------------------------------------------------------ автотест: -- --lobbytest
+# Без роли: хост; он сам запускает второй процесс (клиент, --lobbytest=client), и они проходят лобби по-настоящему
+# (маяк по loopback, подключение к 127.0.0.1, списки игроков, нажатия кнопок, старт матча).
+# Итог печатает «судья» (LobbyJudge) — он переживает перезагрузку сцены при старте матча: `LOBBYTEST: PASS` / `LOBBYTEST: FAIL причина`.
+const RESULT_FILE := "user://lobbytest_client.txt"
+
+
+class LobbyJudge extends Node:
+	var role := ""
+	var file := ""
+	var _t := 0.0
+	var _fail := ""
+
+	func fail(why: String) -> void:
+		if _fail == "":
+			_fail = why
+
+	func _process(delta: float) -> void:
+		_t += delta
+		var done := FileAccess.file_exists(file) and FileAccess.get_file_as_string(file).strip_edges() != ""
+		if role == "client":
+			# клиент: записать итог и выйти через 4 с после старта матча
+			if done and _t > 1.0:
+				print("LOBBYTEST client: ", FileAccess.get_file_as_string(file).strip_edges())
+				get_tree().quit()
+			elif _t > 90.0:
+				print("LOBBYTEST client: FAIL таймаут")
+				get_tree().quit()
+			return
+		if done:
+			var r := FileAccess.get_file_as_string(file).strip_edges()
+			print("LOBBYTEST client: ", r)
+			if _fail == "" and r.begins_with("PASS"):
+				print("LOBBYTEST: PASS")
+			else:
+				print("LOBBYTEST: FAIL ", _fail if _fail != "" else r)
+			get_tree().quit()
+		elif _t > 100.0:
+			print("LOBBYTEST: FAIL таймаут (клиент не доложил)")
+			get_tree().quit()
+
+
 func _shot(n: String) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png("user://lobby_%s.png" % n)
 
@@ -474,74 +539,135 @@ func _wait(sec: float) -> void:
 	await get_tree().create_timer(sec, true, false, true).timeout
 
 
+func _until(cond: Callable, limit: float) -> bool:
+	var t := 0.0
+	while not cond.call() and t < limit:
+		await _wait(0.2)
+		t += 0.2
+	return cond.call()
+
+
 func _run_test() -> void:
 	var role := _arg("--lobbytest")
+	if role != "client":
+		role = "host"
+	var judge := LobbyJudge.new()
+	judge.role = role
+	judge.file = ProjectSettings.globalize_path(RESULT_FILE)
+	get_tree().root.add_child(judge)
 	while menu.current != "main":
 		await get_tree().process_frame
-	await _wait(1.0)
-	var ok := false
+	await _wait(0.5)
 	if role == "host":
-		Settings.data.map = 0
-		host_map = 0
-		_name_host.text = "Хост"
-		Net.my_name = "Хост"
-		open_home()
-		await _wait(0.5)
-		await _shot("home")
-		open_host()
-		await _wait(0.5)
-		await _shot("host_0")
-		var t := 0.0
-		while Net.players.size() < 2 and t < 60.0:
-			await _wait(0.5)
-			t += 0.5
-		await _shot("host_1")
-		var two := Net.players.size() >= 2
-		await _wait(3.0)
-		Net.start_match(0)
-		await _wait(3.0)
-		var started: bool = Game.playing
-		Game.main.toggle_pause()
-		await _wait(1.0)
-		var world_runs := not get_tree().paused
-		print("LOBBYTEST host: pause tree.paused=", get_tree().paused, " panel=", menu.current)
-		await _shot("host_pause")
-		Game.main.toggle_pause()
-		ok = two and started and world_runs
-		print("LOBBYTEST host players=", Net.players.size(), " playing=", started, " world_runs=", world_runs)
-		await _wait(4.0)
+		await _test_host(judge)
 	else:
-		_name_join.text = "Друг"
-		Net.my_name = "Друг"
-		open_home()
-		await _wait(0.3)
-		open_join()
-		await _wait(0.5)
-		await _shot("join_0")
-		var t := 0.0
-		while disc.games.is_empty() and t < 60.0:
-			await _wait(0.5)
-			t += 0.5
-		await _wait(1.0)
-		await _shot("join_1")
-		var found := not disc.games.is_empty()
-		print("LOBBYTEST client found=", disc.games.values())
-		if found:
-			var g: Dictionary = disc.games.values()[0]
-			_join(g.ip, g.port)
-		var flag := {"s": false}
-		Net.match_started.connect(func(_m): flag.s = true)
-		t = 0.0
-		while menu.current != "lobby_wait" and not flag.s and t < 15.0:
-			await _wait(0.2)
-			t += 0.2
-		await _wait(0.3)
-		await _shot("wait")
-		t = 0.0
-		while not flag.s and t < 60.0:
-			await _wait(0.5)
-			t += 0.5
-		ok = found and flag.s
-		await _shot("client_match")
-	print("LOBBYTEST ", role, " ", "PASS" if ok else "FAIL")
-	get_tree().quit()
+		await _test_client(judge)
+
+
+func _test_host(judge: LobbyJudge) -> void:
+	if FileAccess.file_exists(judge.file):
+		DirAccess.remove_absolute(judge.file)
+	# проверка разбора маяка: чужая версия помечается, своя нет
+	var nd := NetDiscovery.new()
+	nd._parse("GRANIT|0.0.bad|x1|А|0|1|24680", "10.0.0.5")
+	nd._parse("GRANIT|%s|x2|Б|1|2|24680" % NetDiscovery.game_version(), "10.0.0.6")
+	nd._parse("мусор", "10.0.0.7")
+	if nd.games.size() != 2 or nd.games["x1"].ver_ok or not nd.games["x2"].ver_ok:
+		judge.fail("разбор маяка/версии")
+	nd.free()
+	var addrs := NetDiscovery.my_addresses()
+	for a in addrs:
+		if a.begins_with("127.") or ":" in a:
+			judge.fail("my_addresses вернул " + a)
+	print("LOBBYTEST host: адреса ", addrs, " цели маяка ", NetDiscovery.beacon_targets())
+	Settings.data.map = 0
+	host_map = 0
+	_name_host.text = "Хост"
+	Net.my_name = "Хост"
+	open_home()
+	await _wait(0.4)
+	await _shot("home")
+	open_host()
+	await _wait(0.4)
+	await _shot("host_0")
+	if menu.current != "lobby_host":
+		judge.fail("экран хоста не открылся")
+	# запуск клиента
+	var args := PackedStringArray(["--path", ProjectSettings.globalize_path("res://"), "--rendering-method", "gl_compatibility",
+		"--resolution", "802x360", "--", "--lobbytest=client", "--touch"])
+	if DisplayServer.get_name() == "headless":
+		args.insert(0, "--headless")
+	var pid := OS.create_process(OS.get_executable_path(), args)
+	print("LOBBYTEST host: клиент pid=", pid)
+	if pid <= 0:
+		judge.fail("не удалось запустить клиента")
+		FileAccess.open(judge.file, FileAccess.WRITE).store_string("FAIL нет клиента")
+		return
+	if not await _until(func(): return Net.players.size() >= 2, 80.0):
+		judge.fail("клиент не подключился")
+		FileAccess.open(judge.file, FileAccess.WRITE).store_string("FAIL")
+		return
+	await _wait(0.6)
+	await _shot("host_1")
+	var names := []
+	for id in Net.players:
+		names.append(str(Net.players[id].name))
+	print("LOBBYTEST host: игроки ", names, " список: ", _players_host.text.replace("\n", " / "))
+	if not (names.has("Хост") and names.has("Друг")) or _players_host.text.find("Друг") < 0:
+		judge.fail("список игроков хоста")
+	await _wait(2.0)
+	_start_btn.pressed.emit()  # дальше сцена перезагружается, итог печатает судья
+
+
+func _test_client(judge: LobbyJudge) -> void:
+	if FileAccess.file_exists(judge.file):
+		DirAccess.remove_absolute(judge.file)
+	var problems := PackedStringArray()
+	_name_join.text = "Друг"
+	Net.my_name = "Друг"
+	open_home()
+	await _wait(0.3)
+	open_join()
+	await _wait(0.5)
+	await _shot("join_0")
+	if not await _until(func(): return not disc.games.is_empty(), 60.0):
+		_report(judge, "FAIL маяк не найден")
+		return
+	await _wait(1.2)  # дать списку перерисоваться
+	await _shot("join_1")
+	var g: Dictionary = disc.games.values()[0]
+	print("LOBBYTEST client: найдена игра ", g)
+	if str(g.name) != "Хост" or int(g.map) != 0 or int(g.count) != 1 or not g.ver_ok:
+		problems.append("данные маяка")
+	var btn: Button = null
+	for ch in _games_box.get_children():
+		if ch is Button:
+			btn = ch
+	if btn == null:
+		_report(judge, "FAIL нет кнопки найденной игры")
+		return
+	var match_flag := {"s": false}
+	Net.match_started.connect(func(_m):
+		# сцена вот-вот перезагрузится — итог пишем сразу
+		match_flag.s = true
+		_report(judge, "PASS" if problems.is_empty() else "FAIL " + ", ".join(problems)))
+	btn.pressed.emit()
+	if not await _until(func(): return menu.current == "lobby_wait", 15.0):
+		_report(judge, "FAIL не дошли до ожидания, статус: " + _join_status.text)
+		return
+	await _wait(0.5)
+	await _shot("wait")
+	print("LOBBYTEST client: ожидание, список: ", _players_wait.text.replace("\n", " / "), " ", _wait_title.text)
+	if _players_wait.text.find("Хост") < 0 or _players_wait.text.find("Друг") < 0:
+		problems.append("список игроков клиента")
+	if _wait_title.text.find("Карта") < 0:
+		problems.append("нет названия карты")
+	if not await _until(func(): return match_flag.s, 60.0):
+		_report(judge, "FAIL матч не начался")
+
+
+func _report(judge: LobbyJudge, text: String) -> void:
+	var f := FileAccess.open(judge.file, FileAccess.WRITE)
+	if f:
+		f.store_string(text)
+		f.close()
