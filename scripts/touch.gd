@@ -99,7 +99,7 @@ func _btn_visible(id: String) -> bool:
 
 
 func _input(event: InputEvent) -> void:
-	if not Game.playing or Game.player == null or Game.player.dead:
+	if not Game.playing or Game.ui_lock or Game.player == null or Game.player.dead:
 		if not fingers.is_empty():
 			_release_all()
 		return

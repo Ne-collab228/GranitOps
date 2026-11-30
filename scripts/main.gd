@@ -266,9 +266,13 @@ func toggle_pause() -> void:
 	if not Game.playing or ended:
 		return
 	paused = not paused
-	get_tree().paused = paused
+	# в сетевой игре мир не останавливается: меню поверх, ввод блокируется Game.ui_lock
+	Game.ui_lock = paused and Net.online
+	get_tree().paused = paused and not Net.online
 	_thermal_off()
-	if paused:
+	if paused and Net.online:
+		pass
+	elif paused:
 		await freeze_3d(true)
 		if not paused:
 			return
@@ -298,6 +302,8 @@ func _back() -> void:
 		menu.show_panel(menu.back_to)
 	elif menu.current == "layout":
 		menu.layout_editor._finish()
+	elif menu.current.begins_with("lobby_"):
+		menu.lobby.back()
 	elif menu.current == "arsenal":
 		Arsenal.store(menu.arsenal_ui.lo)
 		menu._update_loadout_label()
@@ -311,6 +317,7 @@ func restart(autostart: bool) -> void:
 	Game.playing = false
 	Sfx.stop_all()
 	get_tree().paused = false
+	Game.ui_lock = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	get_tree().reload_current_scene()
 
