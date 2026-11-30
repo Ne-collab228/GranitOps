@@ -7,13 +7,15 @@ extends Node
 ## события reliable. Одиночная игра: online = false — все хуки в коде выходят на первой проверке.
 ##
 ## Пакеты и частоты:
-##  _c_state   клиент→хост, 20 Гц, 23 байта: pos f32x3, yaw u16, pitch s8, флаги u8 (присед/мёртв/бег/стрелял),
-##             слот u8, hp u8, машина u8 (255 — пешком), руль s8, газ s8, скорость x/z s8 (×10)
+##  _c_state   клиент→хост, 20 Гц, 23 байта: pos f32x3, yaw u16, pitch s8, флаги u8 (присед/мёртв/бег/стрелял/ручник),
+##             слот u8, hp u8, машина u8 (255 — пешком), руль s8, газ s8 (минус — тормоз/назад), скорость x/z s8 (×10)
 ##  _s_players хост→клиент, 20 Гц: n u8 + n × (peer u32 + 23 байта) — все, кроме получателя
 ##  _s_bots    хост→клиент, 10 Гц, только боты в BOT_RANGE от товарища и только изменившиеся (раз в 1 с — все):
 ##             n u16 + n × 11 байт: номер u16, x/z s16 (1/16 м), y s16 (1/32 м), yaw u8, pitch s8, флаги u8
-##  _s_veh     хост→клиент, 20 Гц для едущих, раз в 2 с для стоящих: n u8 + n × 24 байта
-##             (номер, pos f32x3, кватернион s16x4, скорость s16, флаги)
+##  _s_veh     хост→клиент, 20 Гц для едущих, раз в 2 с для стоящих: n u8 + время хоста u32 (мс) + n × 35 байт
+##             (номер u8, pos f32x3, кватернион s16x4, скорость s16x3 (1/100 м/с), угловая s16x3 (1/1000 рад/с),
+##             флаги u8, корпус u8) — у клиента счисление пути + плавное гашение ошибки (Vehicle.net_apply)
+##  машины, reliable: просьба сесть/выйти (_c_veh_req/_c_veh_leave), места (_v_seats), отказ (_v_deny)
 ##  reliable:  выстрелы игроков (_c_shot/_shot_fx), гранаты, смерть/появление ботов, урон товарищу (_damage),
 ##             попадание товарища (_hit), события миссии (_m_act) и машин (_v_event), сообщения.
 ##  unreliable: выстрел бота (_e_shot) — вспышка/звук/трассер у клиента (пуля для вида, урон шлёт хост).
@@ -44,7 +46,7 @@ const BOT_RANGE := 250.0
 const SHOT_RANGE := 600.0
 const ST_SIZE := 23
 const BOT_SIZE := 11
-const VEH_SIZE := 24
+const VEH_SIZE := 35
 const RESPAWN_T := 10.0
 const EVAC_WAIT := 45.0
 
@@ -243,6 +245,7 @@ func _on_peer_disconnected(id: int) -> void:
 	_loaded.erase(id)
 	_sent_sig.erase(id)
 	_ready_peers.erase(id)
+	_veh_peer_gone(id)
 	_log("отключился %s (peer %d)" % [nm, id])
 	if avatars.has(id):
 		_drop_avatar(id)
@@ -544,6 +547,8 @@ func _write_local(b: PackedByteArray, off: int) -> void:
 		f |= 4
 	if p.fired_recently():
 		f |= 8
+	if p.vehicle and p.vehicle.hand_in:
+		f |= 16
 	b.encode_u8(off + 15, f)
 	b.encode_u8(off + 16, p.weapons.cur)
 	b.encode_u8(off + 17, clampi(int(p.hp), 0, 255))
@@ -579,7 +584,8 @@ func _read_state(id: int, b: PackedByteArray, off: int) -> void:
 	av.throttle = b.decode_s8(off + 20) / 127.0
 	var vel := Vector3(b.decode_s8(off + 21) / 10.0, 0.0, b.decode_s8(off + 22) / 10.0)
 	av.net_state(pos, yaw, pitch, f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0, veh, vel)
-	# этап 2: водитель-клиент — у хоста veh.steer_in/throttle_in из av.steer/av.throttle
+	if veh != null and veh.net_driver == id and is_host():
+		veh.net_input(av.steer, av.throttle, f & 16 != 0)  # водитель-клиент: ввод в физику хоста
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered", 1)
@@ -773,64 +779,7 @@ func _s_bots(b: PackedByteArray) -> void:
 		e.net_apply(pos, b.decode_u8(off + 8) / 256.0 * TAU, b.decode_s8(off + 9) / 127.0 * 1.2, b.decode_u8(off + 10))
 
 
-# ------------------------------------------------------------------ машины (24 байта, 20 Гц для движущихся)
-func _send_vehicles() -> void:
-	if avatars.is_empty() or Game.vehicles.is_empty():
-		return
-	var b := PackedByteArray()
-	b.resize(1 + Game.vehicles.size() * VEH_SIZE)
-	var n := 0
-	for v in Game.vehicles:
-		if not is_instance_valid(v):
-			continue
-		var moving: bool = not v.dead and (not v.freeze or v._kin) and not v.sleeping
-		if not moving and (_tick + v.net_id) % 40 != 0:
-			continue
-		var off := 1 + n * VEH_SIZE
-		var xf: Transform3D = v.global_transform
-		var q := xf.basis.get_rotation_quaternion()
-		b.encode_u8(off, v.net_id)
-		b.encode_float(off + 1, xf.origin.x)
-		b.encode_float(off + 5, xf.origin.y)
-		b.encode_float(off + 9, xf.origin.z)
-		b.encode_s16(off + 13, roundi(q.x * 32767.0))
-		b.encode_s16(off + 15, roundi(q.y * 32767.0))
-		b.encode_s16(off + 17, roundi(q.z * 32767.0))
-		b.encode_s16(off + 19, roundi(q.w * 32767.0))
-		b.encode_s16(off + 21, clampi(roundi(v.speed * 50.0), -32767, 32767))
-		var f := 0
-		if v.ai or v.player != null:
-			f |= 1
-		if v.dead:
-			f |= 2
-		b.encode_u8(off + 23, f)
-		n += 1
-	if n == 0:
-		return
-	b.resize(1 + n * VEH_SIZE)
-	b.encode_u8(0, n)
-	for id in avatars:
-		bytes_out += b.size()
-		_s_veh.rpc_id(id, b)
-
-
-@rpc("authority", "call_remote", "unreliable_ordered", 3)
-func _s_veh(b: PackedByteArray) -> void:
-	bytes_in += b.size()
-	if not in_match or b.size() < 1:
-		return
-	var n := b.decode_u8(0)
-	for k in n:
-		var off := 1 + k * VEH_SIZE
-		if off + VEH_SIZE > b.size():
-			return
-		var i := b.decode_u8(off)
-		if i >= Game.vehicles.size():
-			continue
-		var v: Vehicle = Game.vehicles[i]
-		var pos := Vector3(b.decode_float(off + 1), b.decode_float(off + 5), b.decode_float(off + 9))
-		var q := Quaternion(b.decode_s16(off + 13) / 32767.0, b.decode_s16(off + 15) / 32767.0, b.decode_s16(off + 17) / 32767.0, b.decode_s16(off + 19) / 32767.0).normalized()
-		v.net_apply(Transform3D(Basis(q), pos), b.decode_s16(off + 21) / 50.0, b.decode_u8(off + 23))
+# машины (снапшоты _s_veh, места, ввод водителя-клиента) — блок «Машины по сети» ниже
 
 
 # ================================================================== стрельба
@@ -1181,18 +1130,272 @@ func _damage(dmg: float, from: Vector3) -> void:
 		Game.player.take_damage(dmg, from)
 
 
-# ================================================================== машины
-## Клиент хочет сесть в машину. Этап 1 — заглушка: отказ с сообщением (машины по сети — этап 2).
-func request_enter(_v: Vehicle) -> void:
-	if Game.hud:
-		Game.hud.show_message("Машины в игре по сети — в следующей версии", 2.5)
+# === Машины по сети ===
+## Физика машин — у хоста. Клиент: машины — куклы (Vehicle.net_puppet) по снапшотам _s_veh; чтобы сесть,
+## просит хоста (_c_veh_req), хост выдаёт место (водитель — первым) и рассылает места всем (_v_seats) —
+## двое на одно место не сядут. Водитель-клиент шлёт руль/газ/ручник в своём _c_state (20 Гц), хост
+## подаёт их в физику (Vehicle.net_input); тишина > 0.6 с или отвал — машина тормозит. Выход — локально
+## у выходящего + _c_veh_leave. Урон экипажу от ударов (veh_crew_damage → damage_peer), при взрыве игроки
+## выбрасываются у себя и получают урон своего взрыва (Fx._blast_player).
+
+## Клиент: ждём ответа хоста на просьбу сесть (номер машины, −1 — нет) и время просьбы.
+var _veh_req := -1
+var _veh_req_ms := 0
+var _rtt_ms := 0
+var _rtt_at := 0
+const VEH_PER_PKT := 30  ## 5 + 30 × 35 = 1055 байт — меньше MTU
 
 
-## Этап 1: машины у клиента — куклы (положение из _s_veh, загорание/взрыв — _v_event), сесть в них клиент не может
-## (Vehicle.is_free() = false у куклы). Хост ездит как обычно. Этап 2: request_enter(v) → хост проверяет is_free и
-## отвечает; водитель-клиент шлёт руль/газ в _c_state (байты 19–20 уже есть), физика у хоста (av.steer/throttle).
+## Половина пинга до хоста, с (клиент; упреждение своей машины). Обновляется раз в 0.5 с.
+func rtt_half() -> float:
+	if not is_client() or _peer == null:
+		return 0.0
+	var now := Time.get_ticks_msec()
+	if now - _rtt_at > 500:
+		_rtt_at = now
+		var pp := _peer.get_peer(1)
+		if pp:
+			_rtt_ms = int(pp.get_statistic(ENetPacketPeer.PEER_ROUND_TRIP_TIME))
+	return clampf(_rtt_ms * 0.0005, 0.0, 0.15)
 
 
+## Клиент хочет сесть в машину v (Player.enter_vehicle): место решает хост.
+func request_enter(v: Vehicle) -> void:
+	if not in_match or not is_client() or v == null or v.dead:
+		return
+	var now := Time.get_ticks_msec()
+	if _veh_req >= 0 and now - _veh_req_ms < 2500:
+		return  # ответ ещё в пути — не повторять
+	_veh_req = v.net_id
+	_veh_req_ms = now
+	_c_veh_req.rpc_id(1, v.net_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_veh_req(vi: int) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if not in_match or vi < 0 or vi >= Game.vehicles.size():
+		return
+	var v: Vehicle = Game.vehicles[vi]
+	var av: NetAvatar = avatars.get(id)
+	var why := ""
+	if av == null or not is_instance_valid(av) or av.dead:
+		why = "Нельзя сесть"
+	elif v.dead:
+		why = "Машина уничтожена"
+	elif _seat_anywhere(id) != null:
+		why = "Вы уже в машине"
+	elif av._to.distance_to(v.global_position) > 9.0:
+		why = "Слишком далеко от машины"
+	var s := -1 if why != "" else v.free_seat()
+	if why == "" and s < 0:
+		why = "Свободных мест нет"
+	if why != "":
+		_v_deny.rpc_id(id, vi, why)
+		return
+	host_take_seat(v, s, id)
+
+
+## Хост: занять место s машины v за peer (1 — сам хост) и разослать места.
+func host_take_seat(v: Vehicle, s: int, peer: int) -> void:
+	v.seats[s] = peer
+	if s == 0 and peer != 1:
+		v.net_set_driver(peer)
+	_log("машина #%d: место %d — peer %d" % [v.net_id, s, peer])
+	_send_seats(v)
+
+
+func _send_seats(v: Vehicle) -> void:
+	if in_match and is_host():
+		bytes_out += 8 + Vehicle.SEATS * 4
+		_v_seats.rpc(v.net_id, v.seats)
+
+
+## Хост: машина, в которой сидит peer (null — пешком).
+func _seat_anywhere(peer: int) -> Vehicle:
+	for v in Game.vehicles:
+		if is_instance_valid(v) and v.seat_of(peer) >= 0:
+			return v
+	return null
+
+
+## Хост: освободить место peer в машине v (водитель — машина тормозит).
+func _free_seat(v: Vehicle, peer: int) -> void:
+	var k := v.seat_of(peer)
+	if k < 0:
+		return
+	v.seats[k] = 0
+	if k == 0 and peer != 1:
+		v.net_set_driver(0)
+	_log("машина #%d: место %d свободно (peer %d)" % [v.net_id, k, peer])
+	_send_seats(v)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _v_deny(vi: int, why: String) -> void:
+	if _veh_req == vi:
+		_veh_req = -1
+	if in_match and Game.hud:
+		Game.hud.show_message(why, 2.5)
+
+
+## Все: места машины vi (от хоста). Клиент садится по ответу на свою просьбу или выходит, если его места нет.
+@rpc("authority", "call_remote", "reliable")
+func _v_seats(vi: int, st: PackedInt32Array) -> void:
+	bytes_in += 8 + st.size() * 4
+	if _defer(_v_seats.bind(vi, st)):
+		return
+	if not in_match or vi < 0 or vi >= Game.vehicles.size() or st.size() != Vehicle.SEATS:
+		return
+	var v: Vehicle = Game.vehicles[vi]
+	v.seats = st
+	v.net_seats_changed()
+	var p: Player = Game.player
+	if p == null:
+		return
+	var k := st.find(my_id())
+	if p.vehicle == v and k < 0:
+		p.exit_vehicle(true)  # хост снял с места
+	elif p.vehicle == null and k >= 0:
+		if _veh_req == vi and not p.dead and not v.dead:
+			_veh_req = -1
+			p.board(v, k)
+		else:
+			_c_veh_leave.rpc_id(1, vi)  # ответ опоздал (просьба снята, игрок погиб) — освободить место
+
+
+## Свой игрок вышел из машины (Player.exit_vehicle): хост освобождает место сам, клиент сообщает хосту.
+func vehicle_left(v: Vehicle) -> void:
+	if not in_match or v == null:
+		return
+	if is_host():
+		_free_seat(v, 1)
+	else:
+		var k := v.seat_of(my_id())
+		if k >= 0:
+			v.seats[k] = 0
+			v.net_seats_changed()
+		_c_veh_leave.rpc_id(1, v.net_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _c_veh_leave(vi: int) -> void:
+	if in_match and vi >= 0 and vi < Game.vehicles.size():
+		_free_seat(Game.vehicles[vi], multiplayer.get_remote_sender_id())
+
+
+## Хост: отвалился peer — освободить его места (машина без водителя тормозит).
+func _veh_peer_gone(id: int) -> void:
+	for v in Game.vehicles:
+		if is_instance_valid(v) and v.seat_of(id) >= 0:
+			_free_seat(v, id)
+
+
+## Хост: машина уничтожена — все места свободны (игроки выбрасываются у себя по _v_event).
+func veh_clear(v: Vehicle) -> void:
+	v.net_set_driver(0)
+	for k in Vehicle.SEATS:
+		v.seats[k] = 0
+	_send_seats(v)
+
+
+## Хост: удар машины — урон всем сидящим, кроме своего водителя (его ранит Vehicle.crash сама).
+func veh_crew_damage(v: Vehicle, dmg: float, from: Vector3) -> void:
+	if not is_host():
+		return
+	for k in Vehicle.SEATS:
+		var peer := v.seats[k]
+		if peer == 0 or (peer == 1 and k == 0 and v.player != null):
+			continue
+		damage_peer(peer, dmg, from)
+
+
+## Хост → клиенты: снапшоты машин (едущие 20 Гц, стоящие раз в 2 с, по очереди).
+func _send_vehicles() -> void:
+	if avatars.is_empty() or Game.vehicles.is_empty():
+		return
+	var b := PackedByteArray()
+	var n := 0
+	var now := Time.get_ticks_msec()
+	for v in Game.vehicles:
+		if not is_instance_valid(v):
+			continue
+		var moving: bool = not v.dead and (not v.freeze or v._kin) and not v.sleeping
+		if not moving and (_tick + v.net_id) % 40 != 0:
+			continue
+		if n == 0:
+			b.resize(5 + VEH_PER_PKT * VEH_SIZE)
+		var off := 5 + n * VEH_SIZE
+		var xf: Transform3D = v.global_transform
+		var q := xf.basis.get_rotation_quaternion()
+		var lv: Vector3 = Vector3.ZERO if v.freeze and not v._kin else v.linear_velocity
+		var av: Vector3 = Vector3.ZERO if v.freeze else v.angular_velocity
+		if v._kin:
+			lv = -xf.basis.z * v.cruise  # кинематическая дальняя ИИ-машина едет с крейсерской скоростью
+		b.encode_u8(off, v.net_id)
+		b.encode_float(off + 1, xf.origin.x)
+		b.encode_float(off + 5, xf.origin.y)
+		b.encode_float(off + 9, xf.origin.z)
+		b.encode_s16(off + 13, roundi(q.x * 32767.0))
+		b.encode_s16(off + 15, roundi(q.y * 32767.0))
+		b.encode_s16(off + 17, roundi(q.z * 32767.0))
+		b.encode_s16(off + 19, roundi(q.w * 32767.0))
+		b.encode_s16(off + 21, clampi(roundi(lv.x * 100.0), -32767, 32767))
+		b.encode_s16(off + 23, clampi(roundi(lv.y * 100.0), -32767, 32767))
+		b.encode_s16(off + 25, clampi(roundi(lv.z * 100.0), -32767, 32767))
+		b.encode_s16(off + 27, clampi(roundi(av.x * 1000.0), -32767, 32767))
+		b.encode_s16(off + 29, clampi(roundi(av.y * 1000.0), -32767, 32767))
+		b.encode_s16(off + 31, clampi(roundi(av.z * 1000.0), -32767, 32767))
+		var f := 0
+		if v.ai or v.player != null or v.net_driver != 0:
+			f |= 1
+		if v.dead:
+			f |= 2
+		if v.ai:
+			f |= 4
+		b.encode_u8(off + 33, f)
+		b.encode_u8(off + 34, clampi(roundi(v.hp / maxf(v.hp_max, 1.0) * 255.0), 0, 255))
+		n += 1
+		if n == VEH_PER_PKT:
+			_flush_veh(b, n, now)
+			n = 0
+	if n > 0:
+		_flush_veh(b, n, now)
+
+
+func _flush_veh(b: PackedByteArray, n: int, now: int) -> void:
+	b.resize(5 + n * VEH_SIZE)
+	b.encode_u8(0, n)
+	b.encode_u32(1, now)
+	for id in avatars:
+		bytes_out += b.size()
+		_s_veh.rpc_id(id, b)
+
+
+@rpc("authority", "call_remote", "unreliable_ordered", 3)
+func _s_veh(b: PackedByteArray) -> void:
+	bytes_in += b.size()
+	if not in_match or b.size() < 5:
+		return
+	var n := b.decode_u8(0)
+	var ms := int(b.decode_u32(1))
+	for k in n:
+		var off := 5 + k * VEH_SIZE
+		if off + VEH_SIZE > b.size():
+			return
+		var i := b.decode_u8(off)
+		if i >= Game.vehicles.size():
+			continue
+		var v: Vehicle = Game.vehicles[i]
+		var pos := Vector3(b.decode_float(off + 1), b.decode_float(off + 5), b.decode_float(off + 9))
+		var q := Quaternion(b.decode_s16(off + 13) / 32767.0, b.decode_s16(off + 15) / 32767.0, b.decode_s16(off + 17) / 32767.0, b.decode_s16(off + 19) / 32767.0).normalized()
+		var lv := Vector3(b.decode_s16(off + 21), b.decode_s16(off + 23), b.decode_s16(off + 25)) / 100.0
+		var av := Vector3(b.decode_s16(off + 27), b.decode_s16(off + 29), b.decode_s16(off + 31)) / 1000.0
+		v.net_apply(Transform3D(Basis(q), pos), lv, av, b.decode_u8(off + 33), b.decode_u8(off + 34) / 255.0, ms)
+# === конец блока «Машины по сети» ===
+
+
+# ================================================================== машины: события
 ## Хост: машина загорелась (ev 0) / взорвалась (ev 1).
 func vehicle_event(v: Vehicle, ev: int) -> void:
 	if in_match:

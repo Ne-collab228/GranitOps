@@ -85,7 +85,7 @@ func _btn_pos(b: Array) -> Vector2:
 func _btn_visible(id: String) -> bool:
 	var p: Player = Game.player
 	if p != null and p.vehicle != null:
-		return id == "interact" or id == "pause"
+		return id == "interact" or id == "pause" or (id == "jump" and p.seat == 0)  # прыжок в машине — ручной тормоз
 	match id:
 		"fire2":
 			return bool(Settings.data.left_fire)
@@ -140,6 +140,11 @@ func _down(i: int, pos: Vector2) -> void:
 				"thermal":
 					Settings.data.thermal_bh = not bool(Settings.data.get("thermal_bh", false))
 					Sfx.play("ui_click", -6.0)
+				"jump":
+					if p.vehicle != null:
+						p.t_hand = true
+					else:
+						p.act(id)
 				_:
 					p.act(id)
 			return
@@ -194,6 +199,8 @@ func _up(i: int) -> void:
 			p.t_fire = fingers.values().has("fire") or fingers.values().has("fire2")
 		"interact":
 			p.t_interact = false
+		"jump":
+			p.t_hand = false
 		"ads":
 			if not Settings.data.toggle_ads:
 				p.t_ads = false
@@ -211,6 +218,7 @@ func _release_all() -> void:
 		p.t_fire = false
 		p.t_sprint = false
 		p.t_interact = false
+		p.t_hand = false
 
 
 var ub := UiBatch.new()

@@ -11,6 +11,7 @@ const PORT_DEFAULT := 24680
 const TRAFFIC_MAX := 100000.0  ## средний трафик хоста (вход+выход), байт/с; выше — FAIL
 
 var role := "host"
+var port := PORT_DEFAULT  ## --netport=N (tools/nettest.sh --port=N) — чтобы параллельные прогоны не мешали друг другу
 var net: Node
 var t0 := 0
 var limit_s := 240.0
@@ -39,6 +40,8 @@ func _ready() -> void:
 			role = a.get_slice("=", 1)
 		elif a.begins_with("--nettimeout="):
 			limit_s = float(a.get_slice("=", 1))
+		elif a.begins_with("--netport="):
+			port = int(a.get_slice("=", 1))
 	net = get_node_or_null("/root/Net")
 	t0 = Time.get_ticks_msec()
 	get_tree().node_added.connect(_on_node_added)
@@ -239,11 +242,11 @@ func _host() -> void:
 		if a.begins_with("--map="):
 			map_id = int(a.get_slice("=", 1))
 	net.set("my_name", "ТестХост")
-	var err: int = int(net.call("host"))
+	var err: int = int(net.call("host", port))
 	if err != OK:
 		_fail("создание игры", "Net.host вернул %d" % err)
 		return
-	_ok("создание игры", "порт %d" % PORT_DEFAULT)
+	_ok("создание игры", "порт %d" % port)
 	if not await _need("клиент подключился", func():
 		var p: Variant = net.get("players")
 		return p is Dictionary and p.size() >= 2, 120.0):
@@ -315,27 +318,9 @@ func _host() -> void:
 	else:
 		_fail("граната клиента видна хосту", "у хоста не появился узел Grenade")
 		return
-	# машина
-	var vi: Variant = await _expect("veh_in", 90.0)
-	if vi == null:
-		_fail("машина (посадка)", "сообщения veh_in нет")
+	# машина (водитель — клиент, пассажир — хост)
+	if not await _host_vehicle():
 		return
-	if bool(vi.get("skip", false)):
-		_log("машина (посадка клиента)", "SKIP", str(vi.get("why", "")))
-		_log("машина (выход клиента)", "SKIP", "нет посадки")
-	else:
-		if not await _need("водитель-клиент в машине у хоста", func():
-			var a: Variant = _avatar()
-			return a != null and a.vehicle != null, 15.0):
-			return
-		var vo: Variant = await _expect("veh_out", 60.0)
-		if vo == null:
-			_fail("машина (выход)", "сообщения veh_out нет")
-			return
-		if not await _need("клиент вышел из машины у хоста", func():
-			var a: Variant = _avatar()
-			return a != null and a.vehicle == null, 15.0):
-			return
 	# конец
 	var dn: Variant = await _expect("done", 60.0)
 	if dn == null:
@@ -352,6 +337,123 @@ func _host() -> void:
 	else:
 		_ok("трафик", "среднее %.0f Б/с" % avg)
 	_finish(true)
+
+
+## Хост: клиент сел за руль (у хоста — водитель-клиент, место 0), хост садится пассажиром (место 1),
+## машина едет по вводу клиента, оба выходят, машина без водителя останавливается.
+func _host_vehicle() -> bool:
+	var cid := 0
+	for id in net.get("players"):
+		if int(id) != 1:
+			cid = int(id)
+	var vi: Variant = await _expect("veh_in", 120.0)
+	if vi == null:
+		_fail("машина: посадка клиента", "сообщения veh_in нет")
+		return false
+	if bool(vi.get("fail", false)):
+		_fail("машина: посадка клиента", "клиент: %s" % str(vi.get("why", "")))
+		return false
+	var idx := int(vi.idx)
+	if idx < 0 or idx >= Game.vehicles.size():
+		_fail("машина: посадка клиента", "номер %d вне списка" % idx)
+		return false
+	var v: Vehicle = Game.vehicles[idx]
+	# боты после перестрелки клиента бьют по машине — в тесте корпус прочный (проверяется сеть, а не живучесть)
+	v.hp_max = 1e6
+	v.hp = 1e6
+	if not await _need("водитель-клиент за рулём у хоста", func():
+		var a: Variant = _avatar()
+		return a != null and a.vehicle == v and v.net_driver == cid and v.seats[0] == cid, 15.0, "машина #%d %s" % [idx, v.vid]):
+		return false
+	# хост садится пассажиром: место водителя занято — должно дать место 1
+	var p: Player = Game.player
+	p.global_position = _ground_hop(v.exit_point())
+	await _secs(0.5)
+	p.enter_vehicle(v)
+	if p.vehicle != v or p.seat != 1 or v.seats[1] != 1 or v.seats[0] != cid:
+		_fail("хост садится пассажиром", "vehicle=%s seat=%d места=%s" % [str(p.vehicle), p.seat, str(v.seats)])
+		return false
+	_ok("хост садится пассажиром", "место %d, места %s" % [p.seat, str(v.seats)])
+	_send("host_in", {"seat": p.seat})
+	var p0 := v.global_position
+	# тот же путь у хоста (настоящая физика) — для сравнения дрожания с клиентской куклой
+	var hs := {"pts": PackedVector3Array(), "tms": PackedFloat32Array(), "on": true}
+	_sample_host(v, hs)
+	var dr: Variant = await _expect("drove", 60.0)
+	hs.on = false
+	if dr == null or bool(dr.get("fail", false)):
+		_fail("машина едет по вводу клиента", "клиент: машина не едет; у хоста %s" % v.ai_debug())
+		return false
+	var moved := v.global_position.distance_to(p0)
+	if moved < 3.0:
+		_fail("машина едет по вводу клиента", "у хоста машина сдвинулась на %.1f м" % moved)
+		return false
+	var hj := _jitter(hs.pts, hs.tms)
+	_ok("машина едет по вводу клиента", "у хоста %.1f м, у клиента %.1f м, рывок кадра у клиента %.2f м (средний шаг %.3f м)" % [moved, float(dr.dist), float(dr.jmax), float(dr.javg)])
+	# дрожание куклы у клиента не должно заметно превышать дрожание самой физики (удары, подвеска) у хоста
+	if float(dr.jit) > hj.x + 0.3:
+		_fail("плавность машины у клиента", "дрожание у клиента %.2f м, у хоста %.2f м" % [float(dr.jit), hj.x])
+		return false
+	_ok("плавность машины у клиента", "дрожание у клиента %.3f м (среднее %.3f), у хоста %.3f м (среднее %.3f)" % [float(dr.jit), float(dr.jit_avg), hj.x, hj.y])
+	var dhost := p.global_position.distance_to(v.global_position)
+	if dhost > 3.0:
+		_fail("пассажир-хост едет с машиной", "до машины %.1f м" % dhost)
+		return false
+	_ok("пассажир-хост едет с машиной")
+	p.exit_vehicle()
+	if p.vehicle != null or v.seats[1] != 0:
+		_fail("хост вышел из машины", "места %s" % str(v.seats))
+		return false
+	_ok("хост вышел из машины")
+	_send("host_out", {})
+	var vo: Variant = await _expect("veh_out", 60.0)
+	if vo == null:
+		_fail("машина: выход клиента", "сообщения veh_out нет")
+		return false
+	if not await _need("клиент вышел из машины у хоста", func():
+		var a: Variant = _avatar()
+		return a != null and a.vehicle == null and v.net_driver == 0 and v.seats[0] == 0, 15.0):
+		return false
+	if not await _need("машина без водителя остановилась", func(): return absf(v.speed) < 1.0, 12.0):
+		return false
+	return true
+
+
+func _sample_host(v: Vehicle, hs: Dictionary) -> void:
+	var t := 0.0
+	var pts := PackedVector3Array()
+	var tms := PackedFloat32Array()
+	while hs.on and not finished and is_instance_valid(v):
+		await get_tree().process_frame
+		t += get_process_delta_time()
+		pts.append(v.get_global_transform_interpolated().origin)
+		tms.append(t)
+		hs.pts = pts  # упакованные массивы копируются по значению — отдавать каждый кадр
+		hs.tms = tms
+
+
+## Дрожание пути: отклонение точки от прямой между точками за 0.1 с до и после (макс, среднее), м.
+func _jitter(pts: PackedVector3Array, tms: PackedFloat32Array) -> Vector2:
+	var mx := 0.0
+	var sum := 0.0
+	var n := 0
+	var a := 0
+	var b := 0
+	for i in pts.size():
+		while a < i and tms[i] - tms[a] > 0.1:
+			a += 1
+		while b < pts.size() - 1 and tms[b] - tms[i] < 0.1:
+			b += 1
+		if a == i or b == i or tms[i] - tms[a] < 0.05 or tms[b] - tms[i] < 0.05:
+			continue
+		var k := (tms[i] - tms[a]) / (tms[b] - tms[a])
+		var d := pts[i].distance_to(pts[a].lerp(pts[b], k))
+		if d > mx and OS.has_environment("NETTEST_JDEBUG"):
+			print("JIT t=%.3f d=%.3f" % [tms[i], d])
+		mx = maxf(mx, d)
+		sum += d
+		n += 1
+	return Vector2(mx, sum / maxf(1.0, n))
 
 
 # ------------------------------------------------------------------ клиент
@@ -392,7 +494,7 @@ func _client() -> void:
 		if a.begins_with("--nettest-ip="):
 			ip = a.get_slice("=", 1)
 	net.set("my_name", "ТестКлиент")
-	var err: int = int(net.call("join", ip))
+	var err: int = int(net.call("join", ip, port))
 	if err != OK:
 		_fail("подключение", "Net.join вернул %d" % err)
 		return
@@ -497,38 +599,96 @@ func _client() -> void:
 
 
 func _vehicle_step(p: Player) -> void:
+	# машина, в которую можно сесть за руль (кукла без водителя и не ИИ); хост в тесте ставит её у точки отряда
 	var best: Vehicle = null
 	for v in Game.vehicles:
-		if is_instance_valid(v) and v.is_free() and (best == null or v.global_position.distance_to(p.global_position) < best.global_position.distance_to(p.global_position)):
+		if is_instance_valid(v) and v.net_puppet and v.free_seat() == 0 and (best == null or v.global_position.distance_to(p.global_position) < best.global_position.distance_to(p.global_position)):
 			best = v
 	if best == null:
-		_log("машина", "SKIP", "свободных машин на карте нет")
-		_send("veh_in", {"skip": true, "why": "нет свободных машин"})
+		_send("veh_in", {"fail": true, "why": "нет свободной машины"})
+		_fail("машина: выбор", "нет свободной машины (тестовая у точки отряда не появилась)")
 		return
 	p.global_position = _ground_hop(best.exit_point())
 	await _secs(1.0)
 	var entered := false
 	for i in 6:
 		p.t_interact = true
-		await _secs(0.4)
+		await _secs(0.5)
 		p.t_interact = false
-		await _secs(0.6)
+		await _secs(0.8)
 		if p.vehicle != null:
 			entered = true
 			break
 	if not entered:
-		if not net.has_method("request_enter"):
-			_log("машина (посадка)", "SKIP", "в Net нет request_enter")
-			_send("veh_in", {"skip": true, "why": "в Net нет request_enter"})
-		else:
-			_fail("машина (посадка)", "t_interact не посадил игрока (Player не вызывает Net.request_enter или хост отказал)")
+		_send("veh_in", {"fail": true, "why": "не посадило"})
+		_fail("машина: посадка", "t_interact не посадил игрока (хост отказал или не ответил)")
 		return
-	_ok("посадка в машину", best.vid)
-	_send("veh_in", {"vid": best.vid})
-	p.t_move = Vector2(0, 1)
-	await _secs(3.0)
-	p.t_move = Vector2.ZERO
-	await _secs(2.0)
+	if p.vehicle != best or p.seat != 0 or best.seats[0] != int(multiplayer.get_unique_id()):
+		_send("veh_in", {"fail": true, "why": "не то место"})
+		_fail("машина: посадка", "место %d, места %s" % [p.seat, str(best.seats)])
+		return
+	_ok("посадка за руль (подтверждение хоста)", "%s #%d, места %s" % [best.vid, best.net_id, str(best.seats)])
+	_send("veh_in", {"idx": best.net_id})
+	# хост садится пассажиром — его аватар должен оказаться в этой машине
+	if await _expect("host_in", 30.0) == null:
+		_fail("пассажир-хост", "сообщения host_in нет")
+		return
+	if not await _need("аватар хоста сидит в машине", func():
+		var a: Variant = _avatar()
+		return a != null and a.vehicle == best and best.seat_of(1) == 1 and a.visible, 10.0):
+		return
+	# езда: полгаза 4 с (не разбиться о препятствие на полной скорости; упёрлись — назад); у клиента машина — кукла по снапшотам хоста; рывки — шаг между кадрами
+	var dist := 0.0
+	var steps := PackedFloat32Array()
+	var pts := PackedVector3Array()
+	var tms := PackedFloat32Array()
+	for gear in [1.0, -1.0]:
+		var start := best.get_global_transform_interpolated().origin
+		var prev := start
+		steps.clear()
+		pts.clear()
+		tms.clear()
+		var t := 0.0
+		p.t_move = Vector2(0.0, gear * 0.4)
+		while t < 4.0 and not finished:
+			await get_tree().process_frame
+			var dt := get_process_delta_time()
+			t += dt
+			var cur := best.get_global_transform_interpolated().origin
+			steps.append(cur.distance_to(prev))
+			pts.append(cur)
+			tms.append(t)
+			prev = cur
+		p.t_move = Vector2(0.0, -gear)  # тормоз
+		await _secs(1.0)
+		p.t_move = Vector2.ZERO
+		await _secs(0.5)
+		dist = best.global_position.distance_to(start)
+		if dist >= 3.0:
+			break
+		_log("машина: %s" % ("вперёд" if gear > 0.0 else "назад"), "SKIP", "сдвинулась на %.1f м — упёрлась?" % dist)
+	var jmax := 0.0
+	var jsum := 0.0
+	for x in steps:
+		jmax = maxf(jmax, x)
+		jsum += x
+	var javg := jsum / maxf(1.0, steps.size())
+	var jit := _jitter(pts, tms)
+	if best.dead:
+		_send("drove", {"fail": true})
+		_fail("машина едет (у клиента)", "машина разбилась (hp %.0f)" % best.hp)
+		return
+	if dist < 3.0:
+		_send("drove", {"fail": true})
+		_fail("машина едет (у клиента)", "сдвинулась на %.1f м (вперёд и назад)" % dist)
+		return
+	_ok("машина едет (у клиента)", "%.1f м, кадров %d, шаг средний %.3f м, макс %.3f м; дрожание (отклонение от сглаженного пути ±0.1 с) макс %.3f м, среднее %.3f м" % [dist, steps.size(), javg, jmax, jit.x, jit.y])
+	_send("drove", {"dist": dist, "jmax": jmax, "javg": javg, "jit": jit.x, "jit_avg": jit.y})
+	if await _expect("host_out", 30.0) == null:
+		_fail("пассажир-хост вышел", "сообщения host_out нет")
+		return
+	if not await _need("места: хост вышел", func(): return best.seats[1] == 0, 10.0):
+		return
 	var left := false
 	for i in 6:
 		p.t_interact = true
@@ -541,5 +701,5 @@ func _vehicle_step(p: Player) -> void:
 	if not left:
 		_fail("выход из машины", "игрок остался в машине")
 		return
-	_ok("выход из машины")
+	_ok("выход из машины", "до машины %.1f м" % p.global_position.distance_to(best.global_position))
 	_send("veh_out", {})

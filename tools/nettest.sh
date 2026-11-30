@@ -1,6 +1,7 @@
 #!/bin/sh
 # Сетевой автотест кооператива: хост и клиент двумя процессами через 127.0.0.1 (scripts/net_test.gd).
-# Использование: sh tools/nettest.sh [--x] [--map=N] [--timeout=СЕК] [--nocheck] [--scenario=mission]
+# Использование: sh tools/nettest.sh [--x] [--map=N] [--timeout=СЕК] [--port=N] [--nocheck] [--scenario=mission]
+#   --port — порт ENet (по умолчанию 24680), чтобы параллельные прогоны не мешали друг другу
 #   по умолчанию оба процесса headless; --x — два окна 802x360 с программным GL (tools/run_x.sh, медленно).
 # Логи: $NETTEST_DIR (по умолчанию /tmp/nettest): host.log, client.log. Код возврата 0 — оба PASS, иначе 1.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,11 +12,13 @@ MAP=0
 LIMIT=300
 CHECK=1
 SCEN=""
+PORT=24680
 for a in "$@"; do
   case "$a" in
     --x) MODE=x ;;
     --map=*) MAP="${a#--map=}" ;;
     --timeout=*) LIMIT="${a#--timeout=}" ;;
+    --port=*) PORT="${a#--port=}" ;;
     --nocheck) CHECK=0 ;;
     --scenario=*) SCEN="--scenario=${a#--scenario=}" ;;
     *) echo "неизвестный аргумент: $a"; exit 2 ;;
@@ -39,16 +42,16 @@ trap cleanup EXIT INT TERM
 run() {  # run <роль> <лог> [доп. аргументы игры]
   role="$1"; log="$2"; shift 2
   if [ "$MODE" = x ]; then
-    timeout "$LIMIT" sh tools/run_x.sh --path . --resolution 802x360 -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" $SCEN "$@" >"$log" 2>&1 &
+    timeout "$LIMIT" sh tools/run_x.sh --path . --resolution 802x360 -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" --netport="$PORT" $SCEN "$@" >"$log" 2>&1 &
   else
-    timeout "$LIMIT" "$G" --headless --path . -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" $SCEN "$@" >"$log" 2>&1 &
+    timeout "$LIMIT" "$G" --headless --path . -- --nettest="$role" --nettimeout="$INNER" --map="$MAP" --netport="$PORT" $SCEN "$@" >"$log" 2>&1 &
   fi
   PIDS="$PIDS $!"
 }
 
 run host "$DIR/host.log"
 HP=${PIDS# }
-sleep 8   # хост должен успеть открыть порт 24680
+sleep 8   # хост должен успеть открыть порт
 run client "$DIR/client.log"
 CP=${PIDS##* }
 wait "$HP"; HR=$?

@@ -267,6 +267,8 @@ func _net_start() -> void:
 			return
 		var sp: Array = level.random_spawn() if not Game.test_mode() else [level.spawn_point, 0.0]
 		w = {"seed": randi() % 2000000000 + 1, "spawn": sp[0], "yaw": float(sp[1]), "fixed": Game.test_mode()}
+		if Game.arg_prefix("--nettest"):
+			w["test_car"] = true  # сетевой тест: свободная машина у точки отряда на любой карте (Level.spawn_vehicles)
 		Net.send_world(w)
 	else:
 		Net.client_loaded()
