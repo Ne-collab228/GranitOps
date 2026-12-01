@@ -35,7 +35,16 @@ const BD := {"house": 7.6, "house_fence": 8.0, "house_east": 7.6, "house2": 9.0,
 const GARR := {"house_fence": [1, 0, 0, 0], "house": [1, 0, 0, 0], "house2": [2, 0, 1, 0], "ruin": [1, 0, 0, 0], "cafe": [2, 0, 0, 0],
 	"shop": [1, 0, 0, 1], "block": [3, 0, 1, 0], "house_east": [1, 0, 0, 0], "garages": [1, 0, 0, 0], "warehouse": [2, 0, 0, 0],
 	"hq": [3, 1, 1, 1], "booth": [1, 0, 0, 0]}
-const CONT_MATS := ["container", "container_blue", "container_green", "container_grey", "rust"]
+## Палитра контейнеров порта (приглушённая: красный, синий, зелёный, серый, песочный); один цвет на штабель/ряд.
+const CONT_MATS := ["cnt_red", "cnt_blue", "cnt_green", "cnt_grey", "cnt_sand"]
+## Шаги раскладки контейнеров (контейнер 6.06 x 2.44): зазор 0.1 вдоль и 0.12 поперёк.
+const CONT_STEP_L := 6.16
+const CONT_STEP_W := 2.56
+## Зоны терминала, где блоки контейнеров не ставятся: [x, z, полуширина, полуглубина] (склады, КПП, сарай, барьеры, машины, мешки).
+const TERMINAL_KEEPOUT := [[120.0, 218.0, 14.0, 9.0], [225.0, 218.0, 12.0, 9.0], [172.0, 203.0, 4.0, 4.0], [300.0, 215.0, 4.0, 3.0],
+	[150.0, 205.0, 4.0, 4.0], [210.0, 207.0, 4.0, 4.0], [90.0, 200.0, 4.0, 4.0], [180.0, 345.0, 4.0, 3.0], [250.0, 345.0, 4.0, 3.0],
+	[100.0, 345.0, 4.0, 3.0], [310.0, 330.0, 4.0, 4.0], [142.0, 342.0, 5.0, 3.0], [222.0, 345.0, 5.0, 3.0], [286.0, 302.0, 3.0, 5.0],
+	[205.0, 343.0, 5.0, 4.0], [140.0, 347.0, 7.0, 5.0], [150.0, 345.0, 3.0, 3.0], [245.0, 343.0, 3.0, 3.0], [305.0, 350.0, 4.0, 4.0]]
 
 var noise_c := FastNoiseLite.new()
 var beacon_dish: Node3D
@@ -652,7 +661,8 @@ func _build_port_west() -> void:
 	_crane(g, -152.0, QZ_FRONT - 3.2, true)
 	_crane(g, -57.0, QZ_FRONT - 3.2, true)
 	# двор: контейнеры, поддоны, мешки, блоки
-	for c in [[-140.0, 285.0, 0.0], [-128.0, 285.0, 0.0], [-134.0, 288.5, 0.0], [-100.0, 275.0, 1.57], [-30.0, 290.0, 0.1], [-30.0, 296.5, 0.0]]:
+	for c in [[-140.0, 285.0, 0.0], [-140.0 + CONT_STEP_L, 285.0, 0.0], [-140.0 + 2.0 * CONT_STEP_L, 285.0, 0.0], [-100.0, 275.0, 1.57],
+			[-30.0, 290.0, 0.0], [-30.0, 290.0 + CONT_STEP_W, 0.0]]:
 		_cstack(g, c[0], c[1], c[2], 1 + rng.randi() % 2)
 	_wreck(g, -110.0, 262.0, 0.4)
 	_wreck(g, -175.0, 270.0, 1.3)
@@ -709,11 +719,11 @@ func _build_piers_and_ships() -> void:
 		for s2 in [-1.0, 1.0]:
 			_lamp(g, cx + s2 * (w * 0.5 - 1.6), QZ_FRONT + 40.0, top, 0.0 if s2 < 0.0 else PI)
 	# контейнеры и склад на пирсах — укрытия
-	_cstack(g, -200.0, 430.0, 0.0, 2)
-	_cstack(g, -200.0, 452.0, 0.0, 1)
-	_cstack(g, -105.0, 420.0, 1.57, 2)
-	_cstack(g, -105.0, 470.0, 0.0, 1)
-	_cstack(g, -10.0, 425.0, 0.0, 2)
+	_cstack(g, -200.0, 430.0, 0.0, 2, top)
+	_cstack(g, -200.0, 452.0, 0.0, 1, top)
+	_cstack(g, -105.0, 420.0, 1.57, 2, top)
+	_cstack(g, -105.0, 470.0, 0.0, 1, top)
+	_cstack(g, -10.0, 425.0, 0.0, 2, top)
 	_sandbags(g, Vector2(-206.0, 405.0), Vector2(-200.0, 405.0), top, 4)
 	_sandbags(g, Vector2(-111.0, 495.0), Vector2(-105.0, 495.0), top, 4)
 	_crate(g, -10.0, 470.0, 1.2, 0.3, top)
@@ -779,15 +789,15 @@ func _ship(g: Geo, c: Vector3, yaw: float, length: float, beam: float, kind: int
 		var zend := z_mid + body_l * 0.5 - 5.0
 		var ncol := maxi(1, int((beam - 2.0) / 2.6))
 		var zi := 0
-		while zs + 6.1 < zend:
+		while zs + 6.06 < zend:
 			var lv := 1 + (zi * 7 + 3) % 3
 			for xi in ncol:
-				var lx := (xi - (ncol - 1) * 0.5) * 2.55
+				var lx := (xi - (ncol - 1) * 0.5) * CONT_STEP_W
 				var lvl := lv if (xi + zi) % 4 != 0 else maxi(lv - 1, 1)
 				for k in lvl:
-					var mat: String = CONT_MATS[(xi * 3 + zi * 5 + k) % 5]
+					var mat: String = CONT_MATS[(xi + zi / 2) % 5]
 					g.box_xf(mat, Transform3D(rot, c + rot * Vector3(lx, top + 0.16 + 1.3 + k * 2.6, zs + 3.05)), Vector3(2.44, 2.6, 6.06), false)
-			zs += 6.5
+			zs += CONT_STEP_L
 			zi += 1
 	else:
 		# танкер: трубопровод и горловины
@@ -796,12 +806,15 @@ func _ship(g: Geo, c: Vector3, yaw: float, length: float, beam: float, kind: int
 			g.cyl("plate", Transform3D(rot, c + rot * Vector3(beam * 0.25 * (1.0 if k % 2 == 0 else -1.0), top + 0.6, z_mid - body_l * 0.3 + k * body_l * 0.11)), 1.4, 1.0, 10, false)
 
 
-## Стопка контейнеров на площадке: одиночный ряд (длина вдоль локальной X).
-func _cstack(g: Geo, x: float, z: float, yaw: float, levels: int) -> void:
+## Стопка контейнеров на площадке: одиночный ряд (длина вдоль локальной X), один цвет на всю стопку.
+## y0 — уровень площадки (на пирсах — их верх, чтобы стопка не тонула). Число вызовов rng прежнее.
+func _cstack(g: Geo, x: float, z: float, yaw: float, levels: int, y0 := APRON_H) -> void:
 	var rot := Basis(Vector3.UP, yaw)
-	var y0 := APRON_H
+	var mat := ""
 	for lv in levels:
-		var mat: String = CONT_MATS[rng.randi() % 5]
+		var m: String = CONT_MATS[rng.randi() % 5]
+		if lv == 0:
+			mat = m
 		g.box_xf(mat, Transform3D(rot, Vector3(x, y0 + 1.3 + lv * 2.6, z)), Vector3(6.06, 2.6, 2.44), false)
 	g.collider("metal", Transform3D(rot, Vector3(x, y0 + levels * 1.3, z)), Vector3(6.06, levels * 2.6, 2.44))
 	for c in [Vector3(3.9, 0, 0), Vector3(-3.9, 0, 0), Vector3(0, 0, 1.9), Vector3(0, 0, -1.9)]:
@@ -829,7 +842,7 @@ func _crane(g: Geo, x: float, zs: float, collide: bool, y0 := APRON_H) -> void:
 	g.box("plate_dark", Vector3(x, y0 + 33.5, zs - 14.0), Vector3(6.4, 4.0, 9.0), 0.0, false)
 	g.box("plate_dark", Vector3(x, y0 + 32.0, zs + 30.0), Vector3(3.4, 1.8, 4.0), 0.0, false)
 	g.box("plate_dark", Vector3(x, y0 + 24.0, zs + 30.0), Vector3(2.6, 0.5, 6.2), 0.0, false)
-	g.box(CONT_MATS[int(absf(x)) % 4], Vector3(x, y0 + 22.4, zs + 30.0), Vector3(2.44, 2.6, 6.06), 0.0, false)
+	g.box(CONT_MATS[int(absf(x)) % 5], Vector3(x, y0 + 22.4, zs + 30.0), Vector3(2.44, 2.6, 6.06), 0.0, false)
 	g.box("plate", Vector3(x, y0 + 42.0, zs - 6.0), Vector3(1.2, 16.0, 1.2), 0.0, false)
 	for s in [-0.8, 0.8]:
 		g.box("plate_dark", Vector3(x + s, y0 + 41.0, zs + 28.0), Vector3(0.18, 0.18, 70.0), 0.0, false, 0.14)
@@ -856,8 +869,16 @@ func _build_terminal() -> void:
 			# проезд терминала, железная дорога и пропуски через случайные блоки
 			var skip := road_dist(c.x, c.y) < 12.0 or rng.randf() < 0.3
 			var alongx := rng.randf() < 0.8
+			# блок не должен пересекать склады, КПП и мелкие объекты терминала (TERMINAL_KEEPOUT)
+			var hx := (3.0 * CONT_STEP_L if alongx else 4.0 * CONT_STEP_W) * 0.5 + 0.3
+			var hz := (4.0 * CONT_STEP_W if alongx else 3.0 * CONT_STEP_L) * 0.5 + 0.3
+			var blocked := false
+			for ko in TERMINAL_KEEPOUT:
+				if absf(c.x - float(ko[0])) < hx + float(ko[2]) and absf(c.y - float(ko[1])) < hz + float(ko[3]):
+					blocked = true
+					break
 			if not skip:
-				_cblock(parts[gi], c.x, c.y, alongx, y, 4, 3)
+				_cblock(parts[gi], c.x, c.y, alongx, y, 4, 3, not blocked)
 			bz += pitch_z
 		bx += pitch_x
 	# краны на набережной, один — цель
@@ -897,24 +918,39 @@ func _build_terminal() -> void:
 	rng.state = saved
 
 
-## Блок контейнеров: rows рядов по per штук, ряд — своя высота (1–3), одна коллизия на ряд, углы — укрытия.
-func _cblock(g: Geo, cx: float, cz: float, alongx: bool, y0: float, rows: int, per: int) -> void:
+## Блок контейнеров: rows рядов по per штук, вплотную (зазоры 0.1/0.12 м), вся высота блока одинакова (2–3),
+## цвет один на пару рядов (две «линии»), одна коллизия на ряд, углы — укрытия.
+## build = false: только прожечь те же вызовы rng (пропущенный блок не сдвигает расстановку зданий после терминала).
+func _cblock(g: Geo, cx: float, cz: float, alongx: bool, y0: float, rows: int, per: int, build := true) -> void:
+	var hs: Array[int] = []
+	var ms: Array[int] = []
+	for r in rows:
+		var hr := 1 + rng.randi() % 3
+		hs.append(hr)
+		for k in per:
+			for lv in hr:
+				var m := rng.randi() % 5
+				if k == 0 and lv == 0:
+					ms.append(m)
+	if not build:
+		return
 	var yaw := 0.0 if alongx else PI * 0.5
 	var rot := Basis(Vector3.UP, yaw)
-	var rowz := 2.9
-	var len := per * 6.2
+	var len := per * CONT_STEP_L
+	var h := maxi(2, hs[0])
+	var ca := ms[0]
+	var cb := ms[1] if ms[1] != ms[0] else (ms[0] + 2) % 5
 	for r in rows:
-		var lz := (r - (rows - 1) * 0.5) * rowz
-		var h := 1 + rng.randi() % 3
+		var lz := (r - (rows - 1) * 0.5) * CONT_STEP_W
+		var mat: String = CONT_MATS[ca if r < rows / 2 else cb]
 		for k in per:
-			var lx := (k - (per - 1) * 0.5) * 6.2
+			var lx := (k - (per - 1) * 0.5) * CONT_STEP_L
 			for lv in h:
-				var mat: String = CONT_MATS[rng.randi() % 5]
 				g.box_xf(mat, Transform3D(rot, Vector3(cx, y0 + 1.3 + lv * 2.6, cz) + rot * Vector3(lx, 0, lz)), Vector3(6.06, 2.6, 2.44), false)
 		g.collider("metal", Transform3D(rot, Vector3(cx, y0 + h * 1.3, cz) + rot * Vector3(0, 0, lz)), Vector3(len, h * 2.6, 2.44))
 	for sx in [-1.0, 1.0]:
 		for sz in [-1.0, 1.0]:
-			var q := rot * Vector3(sx * (len * 0.5 + 1.3), 0, sz * (rows * rowz * 0.5 + 1.3))
+			var q := rot * Vector3(sx * (len * 0.5 + 1.3), 0, sz * (rows * CONT_STEP_W * 0.5 + 1.3))
 			cover_points.append(Vector3(cx + q.x, y0, cz + q.z))
 
 
@@ -1200,7 +1236,19 @@ func _build_lighthouse() -> void:
 	mg.collider("metal", Transform3D(Basis(), Vector3(mp.x, my + 11.0, mp.y)), Vector3(1.6, 22.0, 1.6))
 	mg.box("floor", Vector3(mp.x, my + 0.3, mp.y), Vector3(3.2, 0.2, 3.2))
 	mg.box("plate", Vector3(mp.x - 1.0, my + 21.0, mp.y + 0.8), Vector3(0.8, 0.5, 0.3), 0.0, false)
-	mg.box("container_green", Vector3(mp.x + 5.0, my + 1.3, mp.y + 2.0), Vector3(2.44, 2.6, 6.06), 0.0, true)
+	# контейнер у маяка: на склоне ставим на высшую точку основания, пустота под ним закрыта бетонным цоколем
+	var cx0 := mp.x + 5.0
+	var cz0 := mp.y + 2.0
+	var cg_hi := -1000.0
+	var cg_lo := 1000.0
+	for ox in [-1.4, 0.0, 1.4]:
+		for oz in [-3.2, 0.0, 3.2]:
+			var gh := ground(cx0 + ox, cz0 + oz)
+			cg_hi = maxf(cg_hi, gh)
+			cg_lo = minf(cg_lo, gh)
+	var cbase := cg_hi + 0.15
+	mg.box("concrete", Vector3(cx0, (cbase + cg_lo - 0.5) * 0.5, cz0), Vector3(2.3, cbase - cg_lo + 0.5, 5.8), 0.0, true)
+	mg.box(CONT_MATS[2], Vector3(cx0, cbase + 1.3, cz0), Vector3(2.44, 2.6, 6.06), 0.0, true)
 	beacon_node = mg.finish(self, "beacon_mast")
 	_far(beacon_node, 700.0)
 	beacon_dish = Node3D.new()

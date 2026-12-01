@@ -14,6 +14,12 @@ const DEFS := {
 	"container_blue": ["container_side", 2.6, "metal", Color(0.42, 0.6, 0.85)],
 	"container_green": ["container_side", 2.6, "metal", Color(0.5, 0.72, 0.45)],
 	"container_grey": ["container_side", 2.6, "metal", Color(0.72, 0.72, 0.7)],
+	# контейнеры порта: профлист (рёбра) с приглушённой краской; слой общий, оттенок — в цвете вершин (вызовов не добавляет)
+	"cnt_red": ["corrugated_iron_02", 1.6, "metal", Color(1.0, 0.42, 0.34)],
+	"cnt_blue": ["corrugated_iron_02", 1.6, "metal", Color(0.4, 0.62, 1.0)],
+	"cnt_green": ["corrugated_iron_02", 1.6, "metal", Color(0.5, 0.95, 0.6)],
+	"cnt_grey": ["corrugated_iron_02", 1.6, "metal", Color(0.95, 0.95, 0.95)],
+	"cnt_sand": ["corrugated_iron_02", 1.6, "metal", Color(1.0, 0.85, 0.45)],
 	"plate": ["metal_plate", 2.0, "metal"],
 	"plate_dark": ["metal_plate", 1.0, "metal", Color(0.32, 0.33, 0.34)],
 	"wood": ["wood_planks_grey", 2.0, "wood"],
