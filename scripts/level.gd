@@ -13,10 +13,12 @@ const SUN_DIR := Vector3(-0.377, 0.741, 0.556)
 const ROAD_MAX := 30.0
 ## Навигация кусками: ширина полосы соседей при запекании (края кусков совпадают и сшиваются).
 const NAV_BORDER := 4.0
-## Карты: [скрипт, название]. Индекс — Settings.data.map.
+## Карты: [скрипт, название, подпись (необязательно)]. Индекс — Settings.data.map.
 const MAPS := [
-	["res://scripts/map_valley.gd", "Долина «Гранит»"],
-	["res://scripts/map_airfield.gd", "Аэродром «Северный»"],
+	["res://scripts/map_valley.gd", "Долина «Гранит»", "1,2 км, опорная база и деревни, 6 целей"],
+	["res://scripts/map_airfield.gd", "Аэродром «Северный»", "1,4 км, взлётка и зенитная позиция, 5 целей"],
+	["res://scripts/map_pass.gd", "Перевал «Седло»", "1,2 км, серпантин, мост и застава, 4 цели"],
+	["res://scripts/map_port.gd", "Порт «Северная гавань»", "1,2 км, порт, краны, город и маяк, 4 цели"],
 ]
 
 var rng := RandomNumberGenerator.new()
@@ -82,6 +84,12 @@ var _fence_shapes: Array = []
 var _burn := {}
 
 
+## Название и подпись карты для меню (подпись берётся из третьего элемента MAPS, если он есть).
+static func map_info(id: int) -> Dictionary:
+	var m: Array = MAPS[clampi(id, 0, MAPS.size() - 1)]
+	return {"name": str(m[1]), "sub": str(m[2]) if m.size() > 2 else ""}
+
+
 static func create(id: int) -> Level:
 	var s: Script = load(MAPS[clampi(id, 0, MAPS.size() - 1)][0])
 	return s.new() as Level
@@ -127,6 +135,8 @@ func build(bake := false) -> void:
 	_define_enemies()
 	progress.emit("Постройки")
 	await get_tree().process_frame
+	# тени районов, крупных камней и ящиков — общими клетками (Geo.shadow_sink), закрывается после природы
+	Geo.shadow_sink = {}
 	await _build_sites()
 	_finish_fences()
 	progress.emit("Растительность")
@@ -134,6 +144,7 @@ func build(bake := false) -> void:
 	_build_nature()
 	if outer_half <= 0.0:
 		_build_backdrop()
+	Geo.flush_shadows(self)
 	progress.emit("Навигация")
 	await get_tree().process_frame
 	await _setup_navigation(bake)
@@ -154,7 +165,7 @@ func _yard_weight(_x: float, _z: float) -> float:
 
 
 func _terrain_tex() -> Dictionary:
-	return {"a": "sandy_gravel_02", "b": "dry_ground_rocks", "r": "rock_boulder_dry"}
+	return {"a": "sandy_gravel_02", "b": "dry_ground_rocks", "r": "rock_boulder_dry", "grass": Vector3(0.36, 0.36, 0.17), "grass_amt": 0.45}
 
 
 func _tune_environment() -> void:
@@ -311,9 +322,48 @@ func far_step() -> int:
 	return 2 if chunk % 2 == 0 else 3
 
 
+## Запечённые карты рельефа (LightBake): свет (тень солнца + AO) и макро-цвет для «Низкого». null — карты нет (старый кэш).
+var light_tex: Texture2D
+var tint_tex: Texture2D
+var _terrain_shaders := {}
+
+
+func _load_baked_map(path: String) -> Texture2D:
+	if ResourceLoader.exists(path):
+		return load(path) as Texture2D
+	return null
+
+
+## Вариант шейдера рельефа: LIGHTMAP — запечённая тень/AO, LOW — макро-цвет из текстуры (1–3 выборки вместо ~12).
+func _terrain_shader(low: bool) -> Shader:
+	var key := "%d%d" % [1 if light_tex else 0, 1 if (low and tint_tex) else 0]
+	if not _terrain_shaders.has(key):
+		var base: Shader = load("res://scripts/terrain.gdshader")
+		var defs := ""
+		if light_tex:
+			defs += "#define LIGHTMAP\n"
+		if low and tint_tex:
+			defs += "#define LOW\n"
+		if defs == "":
+			_terrain_shaders[key] = base
+		else:
+			var sh := Shader.new()
+			sh.code = base.code.replace("shader_type spatial;", "shader_type spatial;\n" + defs)
+			_terrain_shaders[key] = sh
+	return _terrain_shaders[key]
+
+
 func _make_terrain_mat() -> void:
 	terrain_mat = ShaderMaterial.new()
-	terrain_mat.shader = load("res://scripts/terrain.gdshader")
+	light_tex = _load_baked_map(LightBake.light_path(map_key))
+	tint_tex = _load_baked_map(LightBake.tint_path(map_key))
+	var mh := map_half()
+	terrain_mat.set_shader_parameter("lm_xf", Vector3(-mh, -mh, 0.5 / mh))
+	if light_tex:
+		terrain_mat.set_shader_parameter("lightmap", light_tex)
+	if tint_tex:
+		terrain_mat.set_shader_parameter("tint_map", tint_tex)
+	terrain_mat.shader = _terrain_shader(int(Settings.data.quality) == 0)
 	var tt := _terrain_tex()
 	terrain_mat.set_shader_parameter("tex_a", load("res://assets/tex/%s_diff.jpg" % tt.a))
 	terrain_mat.set_shader_parameter("tex_b", load("res://assets/tex/%s_diff.jpg" % tt.b))
@@ -325,6 +375,9 @@ func _make_terrain_mat() -> void:
 	if tt.has("tint"):
 		terrain_mat.set_shader_parameter("tint", tt.tint)
 	terrain_mat.set_shader_parameter("macro", load("res://assets/gen/macro_noise.png"))
+	for k in ["grass", "grass_amt", "grass_vert", "strata", "rock_dark"]:
+		if tt.has(k):
+			terrain_mat.set_shader_parameter("grass_col" if k == "grass" else k, tt[k])
 
 
 func _instance_terrain() -> void:
@@ -649,7 +702,11 @@ func _setup_environment() -> void:
 	var sky := Sky.new()
 	var pm := PanoramaSkyMaterial.new()
 	var hi: bool = int(Settings.data.quality) >= 2 and not Settings.is_mobile
-	pm.panorama = load(sky_file if sky_file != "" else ("res://assets/sky/sky_4k.hdr" if hi else "res://assets/sky/sky_2k.hdr"))
+	# sky_4k.hdr исключён из экспорта (APK), поэтому берём 4k только если файл реально доступен (запуск из редактора)
+	var sky_path := sky_file if sky_file != "" else "res://assets/sky/sky_2k.hdr"
+	if sky_file == "" and hi and ResourceLoader.exists("res://assets/sky/sky_4k.hdr"):
+		sky_path = "res://assets/sky/sky_4k.hdr"
+	pm.panorama = load(sky_path)
 	sky.sky_material = pm
 	sky.radiance_size = Sky.RADIANCE_SIZE_256 if hi else Sky.RADIANCE_SIZE_128
 	sky.process_mode = Sky.PROCESS_MODE_QUALITY if hi else Sky.PROCESS_MODE_INCREMENTAL
@@ -657,22 +714,24 @@ func _setup_environment() -> void:
 	env.sky = sky
 	env.background_energy_multiplier = 1.9
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_color = Color(0.66, 0.62, 0.56)
-	env.ambient_light_sky_contribution = 0.55
-	env.ambient_light_energy = 0.95
+	# ambient: холодный от неба сверху, тёплый от земли снизу (радиация неба по нормали) + общий мягкий подъём теней
+	env.ambient_light_color = Color(0.66, 0.64, 0.6)
+	env.ambient_light_sky_contribution = 0.5
+	env.ambient_light_energy = 1.25
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_AGX
 	env.tonemap_exposure = 1.0
 	env.fog_enabled = true
 	env.fog_light_color = Color(0.69, 0.73, 0.81)
 	env.fog_light_energy = 1.0
-	# лёгкая дымка: сильный туман «съедал» противников на дальних дистанциях
-	env.fog_density = 0.0005
+	# лёгкая дымка, плавно растёт от камеры (экспонента); цвет — из неба по направлению взгляда (aerial_perspective),
+	# небо у горизонта чуть окрашено туманом — стыка «стеной» нет; сильный туман «съедал» противников вдали
+	env.fog_density = 0.00045
 	env.fog_sun_scatter = 0.1
-	env.fog_aerial_perspective = 0.12
-	env.fog_sky_affect = 0.0
+	env.fog_aerial_perspective = 0.5
+	env.fog_sky_affect = 0.25
 	env.adjustment_enabled = true
-	env.adjustment_contrast = 1.09
+	env.adjustment_contrast = 1.04
 	env.adjustment_saturation = 1.05
 	var we := WorldEnvironment.new()
 	we.environment = env
@@ -702,15 +761,21 @@ func apply_quality() -> void:
 		DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if sh >= 2 else DirectionalLight3D.SHADOW_ORTHOGONAL)
 	sun.directional_shadow_blend_splits = sh >= 4
 	env.glow_enabled = bool(d.glow)
-	env.glow_intensity = 0.5
-	env.glow_bloom = 0.04
-	env.glow_hdr_threshold = 1.1
+	env.glow_intensity = 0.4
+	env.glow_bloom = 0.02
+	env.glow_hdr_threshold = 1.25
 	env.ssao_enabled = bool(d.ssao) and Settings.is_rd
 	env.ssao_radius = 1.2
 	env.ssao_intensity = 1.6
 	if terrain_mat:
 		terrain_mat.set_shader_parameter("use_normal", 1.0 if d.normal_maps else 0.0)
 		terrain_mat.set_shader_parameter("use_far", 1.0 if int(d.quality) >= 1 else 0.0)
+		var tsh := _terrain_shader(int(d.quality) == 0)
+		if terrain_mat.shader != tsh:
+			terrain_mat.shader = tsh
+		# запечённая тень солнца подменяет динамическую за границей теней (0.7..1.0 дальности теней)
+		var sd := Settings.shadow_distance() if sh > 0 else 0.0
+		terrain_mat.set_shader_parameter("shadow_fade", Vector2(sd * 0.8, maxf(sd, 0.01)))
 	Mats.apply_quality()
 	var veg: int = int(d.veg)
 	for v in veg_nodes:
@@ -738,6 +803,12 @@ func apply_quality() -> void:
 # ------------------------------------------------------------------ помощники
 func cover(x: float, z: float, y := -1000.0) -> void:
 	cover_points.append(Vector3(x, ground(x, z) if y < -999.0 else y, z))
+
+
+## Пропсы, чья тень заменяется простой формой (Geo.sink_box): модель -> цилиндр (true) или коробка (false).
+const PROXY_SHADOW := {"old_military_crate": false, "wooden_crate_01": false, "wooden_crate_02": false,
+	"ammo_box": false, "utility_box_01": false, "portable_generator": false, "Barrel_01": true, "Barrel_02": true,
+	"barrel_03": true, "propane_tank": true, "metal_jerrycan_green": false}
 
 
 func _prop(model: String, pos: Vector3, yaw := 0.0, collide := "box", surf := "metal", scale := 1.0) -> Node3D:
@@ -794,6 +865,9 @@ func _prop(model: String, pos: Vector3, yaw := 0.0, collide := "box", surf := "m
 	node.rotation.y = yaw
 	node.scale = Vector3.ONE * scale
 	_props_root.add_child(node)
+	# ящики, бочки, баллоны: тень — коробкой/цилиндром в общих клетках теней, а не своим вызовом в каждом слое
+	if PROXY_SHADOW.has(model) and Geo.sink_box(node.global_transform, _aabbs[model], PROXY_SHADOW[model]):
+		fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if collide != "":
 		var bb: AABB = _aabbs[model]
 		var body := StaticBody3D.new()
@@ -1190,6 +1264,12 @@ func _free_spot(x: float, z: float, margin := 2.0) -> bool:
 	return road_dist(x, z) > 4.5
 
 
+## Общее правило для всех карт: препятствие с коллизией радиусом r не заходит на полотно дороги и обочину
+## (полуширина полотна + r + 1.5 м запаса на проезд машины).
+func road_clear(x: float, z: float, r: float) -> bool:
+	return road_dist(x, z) > road_half + r + 1.5
+
+
 func _cross_mesh(w: float, h: float, planes := 2) -> ArrayMesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -1324,6 +1404,8 @@ func _build_nature() -> void:
 		if not _free_spot(x, z, 3.0):
 			continue
 		var s := rng.randf_range(0.35, 1.0) if rng.randf() < 0.6 else rng.randf_range(1.2, 2.6)
+		if not road_clear(x, z, s * 0.8):
+			continue
 		var rmesh: ArrayMesh = rocks[rng.randi() % 3]
 		var rpos := Vector3(x, ground(x, z) + s * 0.12, z)
 		var rrot := Vector3(rng.randf_range(-0.3, 0.3), rng.randf() * TAU, rng.randf_range(-0.3, 0.3))
@@ -1351,8 +1433,8 @@ func _build_nature() -> void:
 		var rmi := MeshInstance3D.new()
 		rmi.mesh = (rock_chunks[key3] as SurfaceTool).commit()
 		rmi.material_override = rock_mat
-		# мелкие камни: без тени и ближе граница видимости
-		if not key3[1]:
+		# мелкие камни: без тени и ближе граница видимости; тени крупных — в общих клетках теней
+		if not key3[1] or Geo.sink_mesh(rmi.mesh):
 			rmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(rmi)
 		veg_ranges.append([rmi, 360.0 if key3[1] else 200.0])
@@ -1401,6 +1483,10 @@ var tree_mix := {"broadleaf": 0.34, "searsia": 0.3, "fir": 0.24, "dead": 0.12}
 ## Доля площади под рощами (0..1) и плотность деревьев (1 — шаг сетки 8 м).
 var grove_share := 0.3
 var tree_density := 0.8
+## Выше этой отметки деревья не растут (граница леса).
+var tree_max_h := 40.0
+## Деревья для запекания света (LightBake): [позиция основания, высота центра кроны, полуширина, полувысота, непрозрачность].
+var tree_spots: Array = []
 var veg_cell_grass := 22.0
 var veg_cell_tree := 45.0
 
@@ -1558,10 +1644,10 @@ func _build_veg_trees() -> void:
 	for sp in spots:
 		var x: float = sp.x
 		var z: float = sp.y
-		if absf(x) > lim or absf(z) > lim or not _free_spot(x, z, 2.5) or road_dist(x, z) < 5.5:
+		if absf(x) > lim or absf(z) > lim or not _free_spot(x, z, 2.5) or not road_clear(x, z, 0.3):
 			continue
 		var gy := ground(x, z)
-		if gy > 40.0:
+		if gy > tree_max_h:
 			continue
 		if absf(ground(x + 2.0, z) - ground(x - 2.0, z)) > 2.2 or absf(ground(x, z + 2.0) - ground(x, z - 2.0)) > 2.2:
 			continue
@@ -1610,6 +1696,15 @@ func _build_veg_trees() -> void:
 				cols.append(_veg_tint(vr, 0.08))
 			var near := Veg.tree(String(kind), 0)
 			var far := Veg.tree(String(kind), 1)
+			var dd: Dictionary = Veg.D.DATA[String(kind)]
+			for xf in xfs:
+				var t3: Transform3D = xf
+				var ssx := t3.basis.x.length()
+				var ssy := t3.basis.y.length()
+				var c0: float = dd.crown_y0
+				var c1: float = dd.crown_y1
+				tree_spots.append([t3.origin, t3.origin.y + lerpf(c0, c1, 0.55) * ssy, float(dd.radius) * 0.8 * ssx,
+					maxf((c1 - c0) * 0.5 * ssy, 0.5), 0.07 if String(kind) == "dead" else 0.32])
 			var d_near := minf(float(near.vis_end), 65.0)
 			_veg_mm(near, xfs, cols, d_near, 0.0, true, 0)
 			_veg_mm(far, xfs, cols, 260.0, d_near, false, 0)
@@ -1677,6 +1772,8 @@ func _setup_navigation(bake: bool) -> void:
 			region.navigation_mesh = load("%s/%d.res" % [dir, i])
 			add_child(region)
 		nav_ready = true
+		if "--navtest" in OS.get_cmdline_user_args():
+			_nav_selftest()
 		return
 	if not bake:
 		push_warning("нет навигации %s — пеку на лету (запустите -- --bake)" % map_key)
@@ -1693,11 +1790,7 @@ func _setup_navigation(bake: bool) -> void:
 		nm.border_size = NAV_BORDER
 		NavigationServer3D.bake_from_source_geometry_data(nm, src)
 		nm.filter_baking_aabb = AABB()
-		# вершины на сетку: края соседних кусков совпадают точно
-		var verts := nm.vertices
-		for k in verts.size():
-			verts[k] = verts[k].snappedf(0.025)
-		nm.vertices = verts
+		_nav_clean(nm)
 		polys += nm.get_polygon_count()
 		if bake:
 			ResourceSaver.save(nm, "%s/%d.res" % [dir, i], ResourceSaver.FLAG_COMPRESS)
@@ -1709,6 +1802,147 @@ func _setup_navigation(bake: bool) -> void:
 			await get_tree().process_frame
 	print("navmesh %s: %d кусков, %d полигонов" % [map_key, nav_tiles.size(), polys])
 	nav_ready = true
+	if "--navtest" in OS.get_cmdline_user_args():
+		_nav_selftest()
+
+
+## Вершины на сетку (края соседних кусков совпадают точно) и чистка вырожденных полигонов:
+## после привязки к сетке Recast-полигоны схлопываются в «шипы» (ребро a-b-a), и сервер навигации
+## ругается «More than 2 edges tried to occupy the same map rasterization space».
+func _nav_clean(nm: NavigationMesh) -> void:
+	var src := nm.vertices
+	var verts := PackedVector3Array()
+	var index := {}
+	var remap := PackedInt32Array()
+	remap.resize(src.size())
+	for k in src.size():
+		var v: Vector3 = src[k].snappedf(0.025)
+		var key := Vector3i((v / 0.025).round())
+		if not index.has(key):
+			index[key] = verts.size()
+			verts.append(v)
+		remap[k] = index[key]
+	var polys: Array[PackedInt32Array] = []
+	for p in nm.get_polygon_count():
+		var ids: Array[int] = []
+		for i in nm.get_polygon(p):
+			var id: int = remap[i]
+			if ids.is_empty() or ids[ids.size() - 1] != id:
+				ids.append(id)
+		if ids.size() > 1 and ids[0] == ids[ids.size() - 1]:
+			ids.pop_back()
+		# убрать шипы: вершина, у которой соседи совпадают
+		var changed := true
+		while changed and ids.size() >= 3:
+			changed = false
+			for k in ids.size():
+				if ids[(k + ids.size() - 1) % ids.size()] == ids[(k + 1) % ids.size()]:
+					ids.remove_at(k)
+					changed = true
+					break
+		if ids.size() < 3:
+			continue
+		var area := 0.0
+		for k in ids.size():
+			var a: Vector3 = verts[ids[k]]
+			var b: Vector3 = verts[ids[(k + 1) % ids.size()]]
+			area += a.x * b.z - b.x * a.z
+		if absf(area) < 0.01:
+			continue
+		polys.append(PackedInt32Array(ids))
+	_nav_drop_overlaps(verts, polys)
+	nm.clear()
+	nm.vertices = verts
+	for pl in polys:
+		nm.add_polygon(pl)
+
+
+## Перекрывающиеся полигоны (ребро занято больше чем двумя или двумя в одном направлении): из конфликтующих
+## убираем самый мелкий — остальные покрывают то же место, а сервер перестаёт сообщать об ошибках рёбер.
+func _nav_drop_overlaps(verts: PackedVector3Array, polys: Array[PackedInt32Array]) -> void:
+	for _pass in 4:
+		var use := {}
+		for pi in polys.size():
+			var pl := polys[pi]
+			for k in pl.size():
+				var a := pl[k]
+				var b := pl[(k + 1) % pl.size()]
+				var key := Vector2i(mini(a, b), maxi(a, b))
+				if not use.has(key):
+					use[key] = []
+				use[key].append([pi, a < b])
+		var drop := {}
+		for key in use:
+			var l: Array = use[key]
+			var bad := l.size() > 2
+			if l.size() == 2 and l[0][1] == l[1][1]:
+				bad = true
+			if not bad:
+				continue
+			var worst := -1
+			var worst_area := INF
+			for e in l:
+				if drop.has(e[0]):
+					worst = -2
+					break
+				var pl := polys[e[0]]
+				var area := 0.0
+				for k in pl.size():
+					var va := verts[pl[k]]
+					var vb := verts[pl[(k + 1) % pl.size()]]
+					area += va.x * vb.z - vb.x * va.z
+				area = absf(area)
+				if area < worst_area:
+					worst_area = area
+					worst = e[0]
+			if worst >= 0:
+				drop[worst] = true
+		if drop.is_empty():
+			return
+		var keep: Array[PackedInt32Array] = []
+		for pi in polys.size():
+			if not drop.has(pi):
+				keep.append(polys[pi])
+		polys.assign(keep)
+
+
+## `-- --navtest`: путь между центрами соседних кусков (через границу) — проверка, что куски сшиты.
+func _nav_selftest() -> void:
+	var map := get_world_3d().navigation_map
+	for _f in 1500:
+		await get_tree().physics_frame
+		if NavigationServer3D.map_get_iteration_id(map) > 0 and NavigationServer3D.map_get_closest_point(map, nav_tiles[0].get_center()) != Vector3.ZERO:
+			break
+	print("NAVTEST синхронизация: итерация ", NavigationServer3D.map_get_iteration_id(map), " регионов ", NavigationServer3D.map_get_regions(map).size())
+	for _f in 10:
+		await get_tree().physics_frame
+	var cs: Array[Vector3] = []
+	for t in nav_tiles:
+		var c := t.get_center()
+		cs.append(NavigationServer3D.map_get_closest_point(map, Vector3(c.x, ground(c.x, c.z), c.z)))
+	var ok := 0
+	var fail := 0
+	# центр куска может оказаться на изолированной вершине/полке: такие точки (не доходят до точки появления) не считаем
+	var home := NavigationServer3D.map_get_closest_point(map, spawn_point)
+	var reach: Array[bool] = []
+	for i in nav_tiles.size():
+		var hp := NavigationServer3D.map_get_path(map, cs[i], home, true)
+		reach.append(hp.size() > 1 and hp[hp.size() - 1].distance_to(home) < 12.0)
+	var skipped := 0
+	for i in nav_tiles.size():
+		for j in range(i + 1, nav_tiles.size()):
+			if cs[i].distance_to(cs[j]) > chunk * cell * 1.1:
+				continue
+			if not reach[i] or not reach[j]:
+				skipped += 1
+				continue
+			var path := NavigationServer3D.map_get_path(map, cs[i], cs[j], true)
+			if path.size() > 1 and path[path.size() - 1].distance_to(cs[j]) < 12.0:  # допуск: центр куска мог попасть на крошечный островок
+				ok += 1
+			else:
+				fail += 1
+				print("NAVTEST нет пути ", i, " -> ", j, " ", cs[i], " -> ", cs[j], " конец пути ", path[path.size() - 1] if path.size() > 0 else Vector3.ZERO)
+	print("NAVTEST %s: путей через границы кусков ок %d, нет %d (пропущено из-за изолированных центров: %d)" % [map_key, ok, fail, skipped])
 
 
 # ------------------------------------------------------------------ случайная точка появления
@@ -1825,7 +2059,10 @@ func spawn_vehicles(parent: Node) -> void:
 
 ## Ставит машину на землю (по склону), если место свободно (иначе пробует сдвиги до jitter м). null — не влезла.
 func _place_vehicle(parent: Node, id: String, color: int, x: float, z: float, yaw: float, r: RandomNumberGenerator, jitter := 4.0) -> Vehicle:
-	var m: VehicleModel = load("res://assets/vehicles/%s.res" % id)
+	var m: VehicleModel = load("res://assets/vehicles/%s.res" % id) as VehicleModel
+	if m == null:
+		push_warning("Машина %s: модель не загрузилась, пропущена" % id)
+		return null
 	var bb := m.body_aabb
 	var space := get_world_3d().direct_space_state
 	for t in 6:
@@ -1946,6 +2183,11 @@ func bake_map_image() -> void:
 	var err := ResourceSaver.save(tex, map_tex_path(map_key))
 	print("карта %s: %dx%d, коробок построек %d, сохранение=%d, %d мс" % [map_key, T, T, boxes, err, Time.get_ticks_msec() - t0])
 	img.save_png("user://map_%s.png" % map_key)
+
+
+## Запекает карты света и макро-цвета рельефа (assets/maps/<карта>_light.png, _tint.png). Вызывается из --bake / --bakelight.
+func bake_light_maps(only_tint := false) -> void:
+	await LightBake.run(self, only_tint)
 
 
 # ------------------------------------------------------------------ тепловизор

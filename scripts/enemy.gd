@@ -41,6 +41,11 @@ var pivot: Node3D
 var shape: CollisionShape3D
 var glint: MeshInstance3D
 var on_screen := true
+## Дальний солдат рисуется общим MultiMesh (FarCrowd): свой меш скрыт, поза не считается.
+var crowd := false
+var _posed := false
+var shadow_on := true
+var _lod_mis: Array[MeshInstance3D] = []
 
 var awareness := 0.0
 var alert := false
@@ -143,6 +148,7 @@ func _ready() -> void:
 			# тени рисуются только вблизи, дальнему упрощённому солдату тень не нужна
 			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		skel.add_child(mi)
+		_lod_mis.append(mi)
 		# без пути к скелету меш не деформируется (по умолчанию путь пустой) — солдаты стояли «статуями»
 		mi.skeleton = NodePath("..")
 		mi.skin = SoldierRig.skin(skel)
@@ -503,6 +509,7 @@ func _physics_process(delta: float) -> void:
 	think_t -= delta
 	if think_t <= 0.0:
 		var far: bool = state != St.COMBAT and global_position.distance_to(p.global_position) > 170.0
+		_far = state != St.COMBAT and (far or global_position.distance_squared_to(p.global_position) > 22500.0)
 		var interval := 0.5 if far else 0.18
 		think_t = interval
 		_perceive(interval)
@@ -511,6 +518,11 @@ func _physics_process(delta: float) -> void:
 	react_t = maxf(0.0, react_t - delta)
 	if state == St.COMBAT:
 		_fire_logic(delta)
+	elif _far and path.is_empty() and settle <= 0 and is_on_floor() and absf(velocity.x) + absf(velocity.z) < 0.02:
+		# дальний бот стоит на месте (не в тревоге): без физики движения, только поворот
+		yaw = lerp_angle(yaw, target_yaw, minf(1.0, delta * 7.0))
+		pivot.rotation.y = yaw
+		return
 	_move(delta, p)
 
 
@@ -642,6 +654,13 @@ func _process(delta: float) -> void:
 				set_process(false)
 				set_physics_process(false)
 		return
+	if _far and state != St.COMBAT:
+		# дальше 150 м, не в тревоге: визуальная часть раз в 3 кадра (накопленный dt)
+		_far_acc += delta
+		if (Engine.get_process_frames() + _pose_phase) % 3 != 0:
+			return
+		delta = _far_acc
+		_far_acc = 0.0
 	mark_t = maxf(0.0, mark_t - delta)
 	crouch = move_toward(crouch, 1.0 if want_crouch else 0.0, delta * 4.5)
 	var cap := shape.shape as CapsuleShape3D
@@ -654,7 +673,7 @@ func _process(delta: float) -> void:
 		if glint.visible:
 			var s := 0.6 + 0.4 * sin(Time.get_ticks_msec() * 0.02)
 			glint.scale = Vector3(s, s, s)
-	if on_screen and not Game.no_pose:
+	if on_screen and not Game.no_pose and not crowd:
 		# анимация скелета в GDScript дорогая для слабого процессора: дальних солдат обновляем реже
 		_pose_acc += delta
 		var step := 1
@@ -668,10 +687,22 @@ func _process(delta: float) -> void:
 
 
 var _pose_acc := 0.0
+var _far := false  # дальше 150 м и не в бою: прореженная обработка
+var _far_acc := 0.0
 var _pose_phase := randi() % 4
 
 
+func set_crowd(on: bool) -> void:
+	crowd = on
+	for mi in _lod_mis:
+		mi.visible = not on
+	if not on:
+		_pose_acc = 0.0
+		_pose(0.0)
+
+
 func _pose(delta: float, limp := 0.0) -> void:
+	_posed = true
 	var sp := Vector2(velocity.x, velocity.z).length()
 	var mv := clampf(sp / 0.6, 0.0, 1.0) * (1.0 - limp)
 	var prev_c := cos(gait)
@@ -681,7 +712,10 @@ func _pose(delta: float, limp := 0.0) -> void:
 	var co := cos(gait)
 	# шаг — в момент постановки пятки (нога в крайнем положении)
 	if mv > 0.5 and prev_c * co < 0.0 and Game.player and global_position.distance_to(Game.player.global_position) < 28.0:
-		Sfx.step(false, global_position, -12.0)
+		var sq := PhysicsRayQueryParameters3D.create(global_position + Vector3(0, 0.3, 0), global_position - Vector3(0, 0.5, 0), Game.L_WORLD)
+		var sh := get_world_3d().direct_space_state.intersect_ray(sq)
+		var surf: String = str(sh.collider.get_meta("surf", "dirt")) if not sh.is_empty() else "dirt"
+		Sfx.step(surf != "dirt", global_position, -12.0, false, surf)
 	var run := clampf(sp / 4.4, 0.0, 1.0)
 	var c := crouch
 	# размах бедра из скорости и частоты: длина шага = скорость / шагов в секунду — ступни не «скользят»

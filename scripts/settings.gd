@@ -22,7 +22,7 @@ const MAX_H := [720, 864, 1080, 0]
 const SHADOW_SIZE := [0, 1024, 2048, 2048, 4096]
 ## Тени только вблизи: каждый слой теней заново рисует всё, что в него попало, а на слабом телефоне
 ## упор именно в число вызовов отрисовки. Дальше этой границы — только затенение у земли (цвет вершин).
-const SHADOW_DIST := [0.0, 25.0, 40.0, 60.0, 120.0]
+const SHADOW_DIST := [0.0, 28.0, 45.0, 80.0, 130.0]
 
 var is_mobile := false
 var touch_ui := false
@@ -32,7 +32,7 @@ var gpu_name := ""
 var data := {
 	"quality": 2, "scale": 1.0, "shadows": 3, "aa": 1, "glow": true, "normal_maps": true,
 	"veg": 2, "ssao": false, "draw": 1.0, "lod": 1.0,
-	"dyn_res": false, "fps_cap": 0, "show_fps": false,
+	"dyn_res": false, "fps_cap": 0, "show_fps": false, "send_logs": true,
 	"sens": 1.0, "ads_sens": 0.75, "invert_y": false, "gyro": false, "aim_assist": true,
 	"auto_fire": false, "left_fire": true, "toggle_ads": true, "vibration": true,
 	"fov": 75.0, "volume": 0.9, "difficulty": 1, "renderer": "auto",

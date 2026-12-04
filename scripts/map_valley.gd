@@ -135,17 +135,19 @@ func _terrain_tex() -> Dictionary:
 ## Цветокоррекция и свет (бесплатно для GPU): тёплое солнце, холодные тени, воздушная перспектива,
 ## чуть больше контраста — картинка объёмнее без новых проходов рендера.
 func _tune_environment() -> void:
+	# сухая долина: тёплое низкое солнце, холодные синеватые тени, дальняя дымка тёплым песочным оттенком у горизонта
 	env.tonemap_exposure = 1.04
-	env.adjustment_contrast = 1.13
+	env.adjustment_contrast = 1.05
 	env.adjustment_saturation = 1.1
-	env.ambient_light_color = Color(0.6, 0.65, 0.74)
+	env.ambient_light_color = Color(0.6, 0.66, 0.76)
 	env.ambient_light_sky_contribution = 0.5
-	env.fog_light_color = Color(0.66, 0.72, 0.82)
+	env.ambient_light_energy = 1.3
+	env.fog_light_color = Color(0.72, 0.74, 0.8)
 	env.fog_density = 0.0006
-	env.fog_aerial_perspective = 0.3
-	env.fog_sun_scatter = 0.18
-	sun.light_color = Color(1.0, 0.92, 0.8)
-	sun.light_energy = 1.25
+	env.fog_aerial_perspective = 0.55
+	env.fog_sun_scatter = 0.25
+	sun.light_color = Color(1.0, 0.91, 0.77)
+	sun.light_energy = 1.35
 
 
 func _setup_pads() -> void:
