@@ -13,10 +13,12 @@ const SUN_DIR := Vector3(-0.377, 0.741, 0.556)
 const ROAD_MAX := 30.0
 ## Навигация кусками: ширина полосы соседей при запекании (края кусков совпадают и сшиваются).
 const NAV_BORDER := 4.0
-## Карты: [скрипт, название]. Индекс — Settings.data.map.
+## Карты: [скрипт, название, подпись (необязательно)]. Индекс — Settings.data.map.
 const MAPS := [
-	["res://scripts/map_valley.gd", "Долина «Гранит»"],
-	["res://scripts/map_airfield.gd", "Аэродром «Северный»"],
+	["res://scripts/map_valley.gd", "Долина «Гранит»", "1,2 км, опорная база и деревни, 6 целей"],
+	["res://scripts/map_airfield.gd", "Аэродром «Северный»", "1,4 км, взлётка и зенитная позиция, 5 целей"],
+	["res://scripts/map_pass.gd", "Перевал «Седло»", "1,2 км, серпантин, мост и застава, 4 цели"],
+	["res://scripts/map_port.gd", "Порт «Северная гавань»", "1,2 км, порт, краны, город и маяк, 4 цели"],
 ]
 
 var rng := RandomNumberGenerator.new()
@@ -39,6 +41,8 @@ var env: Environment
 var sun: DirectionalLight3D
 var nav_ready := false
 var veg_nodes: Array = []
+var _districts: Array[Node] = []
+const DISTRICT_FAR := 520.0
 ## [узел, базовая дальность видимости] — дальность умножается на настройку «draw»
 var veg_ranges: Array = []
 var terrain_mat: ShaderMaterial
@@ -80,6 +84,12 @@ var site_points: Array[Vector3] = []
 var blast_fx := {}
 var _fence_shapes: Array = []
 var _burn := {}
+
+
+## Название и подпись карты для меню (подпись берётся из третьего элемента MAPS, если он есть).
+static func map_info(id: int) -> Dictionary:
+	var m: Array = MAPS[clampi(id, 0, MAPS.size() - 1)]
+	return {"name": str(m[1]), "sub": str(m[2]) if m.size() > 2 else ""}
 
 
 static func create(id: int) -> Level:
@@ -127,6 +137,8 @@ func build(bake := false) -> void:
 	_define_enemies()
 	progress.emit("Постройки")
 	await get_tree().process_frame
+	# тени районов, крупных камней и ящиков — общими клетками (Geo.shadow_sink), закрывается после природы
+	Geo.shadow_sink = {}
 	await _build_sites()
 	_finish_fences()
 	progress.emit("Растительность")
@@ -134,6 +146,7 @@ func build(bake := false) -> void:
 	_build_nature()
 	if outer_half <= 0.0:
 		_build_backdrop()
+	Geo.flush_shadows(self)
 	progress.emit("Навигация")
 	await get_tree().process_frame
 	await _setup_navigation(bake)
@@ -154,7 +167,7 @@ func _yard_weight(_x: float, _z: float) -> float:
 
 
 func _terrain_tex() -> Dictionary:
-	return {"a": "sandy_gravel_02", "b": "dry_ground_rocks", "r": "rock_boulder_dry"}
+	return {"a": "sandy_gravel_02", "b": "dry_ground_rocks", "r": "rock_boulder_dry", "grass": Vector3(0.36, 0.36, 0.17), "grass_amt": 0.45}
 
 
 func _tune_environment() -> void:
@@ -275,7 +288,7 @@ func gpos(x: float, z: float, lift := 0.0) -> Vector3:
 ## Ключ кэша рельефа: параметры + высоты и цвета в 81 точке + дороги и площадки.
 ## Любая правка рельефа/дорог/площадок меняет ключ — кэш пересчитается сам.
 func terrain_key() -> String:
-	var parts := PackedStringArray([map_key, terrain_ver, str(size), str(cell), str(chunk), str(far_step()), "o4", str(outer_half), str(outer_cell), str(roads), str(pads)])
+	var parts := PackedStringArray([map_key, terrain_ver, str(size), str(cell), str(chunk), str(far_step()), "o7", str(outer_half), str(outer_cell), str(roads), str(pads)])
 	for iz in 9:
 		for ix in 9:
 			var x := -size * 0.5 + size * (ix + 0.37) / 9.0
@@ -325,6 +338,9 @@ func _make_terrain_mat() -> void:
 	if tt.has("tint"):
 		terrain_mat.set_shader_parameter("tint", tt.tint)
 	terrain_mat.set_shader_parameter("macro", load("res://assets/gen/macro_noise.png"))
+	for k in ["grass", "grass_amt", "grass_vert", "strata", "rock_dark"]:
+		if tt.has(k):
+			terrain_mat.set_shader_parameter("grass_col" if k == "grass" else k, tt[k])
 
 
 func _instance_terrain() -> void:
@@ -357,7 +373,7 @@ func _instance_terrain() -> void:
 		omi.mesh = m
 		omi.material_override = terrain_mat
 		omi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		omi.name = "terrain_outer"
+		omi.name = "terrain_outer_%d" % tdata.outer.find(m)
 		add_child(omi)
 
 
@@ -569,7 +585,7 @@ func _chunk_shape(x0: int, z0: int) -> ConcavePolygonShape3D:
 	return shape
 
 
-## Дальние горы вокруг подробной сетки: та же функция высоты, ячейка outer_cell, 4 куска по сторонам света.
+## Дальние горы вокруг подробной сетки: та же функция высоты, ячейка outer_cell, куски сеткой 4x4 с LOD.
 func _outer_meshes() -> Array[ArrayMesh]:
 	var half := size * 0.5
 	var cnt := int(round(outer_half * 2.0 / outer_cell))
@@ -587,7 +603,9 @@ func _outer_meshes() -> Array[ArrayMesh]:
 			# ячейки внутри подробной сетки пропускаем
 			if absf(cx) < half and absf(cz) < half:
 				continue
-			var gk := int(floor((atan2(cz, cx) + PI) / TAU * 4.0)) % 4
+			# куски сеткой 4x4 (раньше — 4 сектора): LOD выбирается по расстоянию до коробки куска, а коробка сектора
+			# доходит до игровой зоны — дальние горы всегда рисовались в полной детализации
+			var gk := clampi(int((cx + outer_half) / (outer_half * 2.0) * 4.0), 0, 3) + 4 * clampi(int((cz + outer_half) / (outer_half * 2.0) * 4.0), 0, 3)
 			if not groups.has(gk):
 				groups[gk] = [PackedVector3Array(), PackedVector3Array(), PackedColorArray()]
 			# Packed-массивы копируются при чтении из Array — копим в локальные и кладём обратно
@@ -619,9 +637,16 @@ func _outer_meshes() -> Array[ArrayMesh]:
 		arrays[Mesh.ARRAY_VERTEX] = g[0]
 		arrays[Mesh.ARRAY_NORMAL] = g[1]
 		arrays[Mesh.ARRAY_COLOR] = g[2]
-		var mesh := ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		out.append(mesh)
+		# Дальние горы — сплошная сетка с ячейкой outer_cell до горизонта (Аэродром: 4 куска, ~110 тыс. треугольников
+		# в кадре на любом пресете, замер 2.0). Индексируем и строим LOD (meshoptimizer): дальше движок берёт
+		# упрощённые уровни по mesh_lod_threshold. Хранится в кэше рельефа (ключ «o7»).
+		var st := SurfaceTool.new()
+		st.create_from_arrays(arrays)
+		st.index()
+		var im := ImporterMesh.new()
+		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, st.commit_to_arrays())
+		im.generate_lods(25.0, 60.0, [])
+		out.append(im.get_mesh())
 	return out
 
 
@@ -649,7 +674,11 @@ func _setup_environment() -> void:
 	var sky := Sky.new()
 	var pm := PanoramaSkyMaterial.new()
 	var hi: bool = int(Settings.data.quality) >= 2 and not Settings.is_mobile
-	pm.panorama = load(sky_file if sky_file != "" else ("res://assets/sky/sky_4k.hdr" if hi else "res://assets/sky/sky_2k.hdr"))
+	# sky_4k.hdr исключён из экспорта (APK), поэтому берём 4k только если файл реально доступен (запуск из редактора)
+	var sky_path := sky_file if sky_file != "" else "res://assets/sky/sky_2k.hdr"
+	if sky_file == "" and hi and ResourceLoader.exists("res://assets/sky/sky_4k.hdr"):
+		sky_path = "res://assets/sky/sky_4k.hdr"
+	pm.panorama = load(sky_path)
 	sky.sky_material = pm
 	sky.radiance_size = Sky.RADIANCE_SIZE_256 if hi else Sky.RADIANCE_SIZE_128
 	sky.process_mode = Sky.PROCESS_MODE_QUALITY if hi else Sky.PROCESS_MODE_INCREMENTAL
@@ -722,6 +751,23 @@ func apply_quality() -> void:
 		if v.size() > 2:
 			# дальний LOD деревьев: начало совпадает с концом ближнего
 			(v[0] as GeometryInstance3D).visibility_range_begin = float(v[2]) * dk
+	# Склеенные районы (Geo.finish) рисуются целиком с любого расстояния, а LOD для коробок не строится (meshoptimizer
+	# их не упрощает): деревня/база — 30–70 тыс. треугольников даже у горизонта (замер 2.0). На низком/среднем район,
+	# весь дальше ~520 м (противники дальше 320 м не рисуются вовсе), скрывается. Дальность — до центра коробки.
+	if _districts.is_empty():
+		for n in find_children("*", "MeshInstance3D", true, false):
+			if n.has_meta("geo_district"):
+				_districts.append(n)
+	for mi in _districts:
+		if not is_instance_valid(mi):
+			continue
+		var gi := mi as MeshInstance3D
+		if int(d.quality) >= 2:
+			gi.visibility_range_end = 0.0
+		else:
+			var half_diag := gi.get_aabb().size.length() * 0.5
+			gi.visibility_range_end = (DISTRICT_FAR + half_diag) * float(d.draw) / 0.8
+			gi.visibility_range_end_margin = 30.0
 	for c in _props_root.get_children():
 		var mis: Array = Mats.mesh_instances(c)
 		var sz := 0.0
@@ -738,6 +784,12 @@ func apply_quality() -> void:
 # ------------------------------------------------------------------ помощники
 func cover(x: float, z: float, y := -1000.0) -> void:
 	cover_points.append(Vector3(x, ground(x, z) if y < -999.0 else y, z))
+
+
+## Пропсы, чья тень заменяется простой формой (Geo.sink_box): модель -> цилиндр (true) или коробка (false).
+const PROXY_SHADOW := {"old_military_crate": false, "wooden_crate_01": false, "wooden_crate_02": false,
+	"ammo_box": false, "utility_box_01": false, "portable_generator": false, "Barrel_01": true, "Barrel_02": true,
+	"barrel_03": true, "propane_tank": true, "metal_jerrycan_green": false}
 
 
 func _prop(model: String, pos: Vector3, yaw := 0.0, collide := "box", surf := "metal", scale := 1.0) -> Node3D:
@@ -794,6 +846,9 @@ func _prop(model: String, pos: Vector3, yaw := 0.0, collide := "box", surf := "m
 	node.rotation.y = yaw
 	node.scale = Vector3.ONE * scale
 	_props_root.add_child(node)
+	# ящики, бочки, баллоны: тень — коробкой/цилиндром в общих клетках теней, а не своим вызовом в каждом слое
+	if PROXY_SHADOW.has(model) and Geo.sink_box(node.global_transform, _aabbs[model], PROXY_SHADOW[model]):
+		fmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if collide != "":
 		var bb: AABB = _aabbs[model]
 		var body := StaticBody3D.new()
@@ -1190,6 +1245,12 @@ func _free_spot(x: float, z: float, margin := 2.0) -> bool:
 	return road_dist(x, z) > 4.5
 
 
+## Общее правило для всех карт: препятствие с коллизией радиусом r не заходит на полотно дороги и обочину
+## (полуширина полотна + r + 1.5 м запаса на проезд машины).
+func road_clear(x: float, z: float, r: float) -> bool:
+	return road_dist(x, z) > road_half + r + 1.5
+
+
 func _cross_mesh(w: float, h: float, planes := 2) -> ArrayMesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -1324,6 +1385,8 @@ func _build_nature() -> void:
 		if not _free_spot(x, z, 3.0):
 			continue
 		var s := rng.randf_range(0.35, 1.0) if rng.randf() < 0.6 else rng.randf_range(1.2, 2.6)
+		if not road_clear(x, z, s * 0.8):
+			continue
 		var rmesh: ArrayMesh = rocks[rng.randi() % 3]
 		var rpos := Vector3(x, ground(x, z) + s * 0.12, z)
 		var rrot := Vector3(rng.randf_range(-0.3, 0.3), rng.randf() * TAU, rng.randf_range(-0.3, 0.3))
@@ -1351,8 +1414,8 @@ func _build_nature() -> void:
 		var rmi := MeshInstance3D.new()
 		rmi.mesh = (rock_chunks[key3] as SurfaceTool).commit()
 		rmi.material_override = rock_mat
-		# мелкие камни: без тени и ближе граница видимости
-		if not key3[1]:
+		# мелкие камни: без тени и ближе граница видимости; тени крупных — в общих клетках теней
+		if not key3[1] or Geo.sink_mesh(rmi.mesh):
 			rmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(rmi)
 		veg_ranges.append([rmi, 360.0 if key3[1] else 200.0])
@@ -1401,6 +1464,8 @@ var tree_mix := {"broadleaf": 0.34, "searsia": 0.3, "fir": 0.24, "dead": 0.12}
 ## Доля площади под рощами (0..1) и плотность деревьев (1 — шаг сетки 8 м).
 var grove_share := 0.3
 var tree_density := 0.8
+## Выше этой отметки деревья не растут (граница леса).
+var tree_max_h := 40.0
 var veg_cell_grass := 22.0
 var veg_cell_tree := 45.0
 
@@ -1558,10 +1623,10 @@ func _build_veg_trees() -> void:
 	for sp in spots:
 		var x: float = sp.x
 		var z: float = sp.y
-		if absf(x) > lim or absf(z) > lim or not _free_spot(x, z, 2.5) or road_dist(x, z) < 5.5:
+		if absf(x) > lim or absf(z) > lim or not _free_spot(x, z, 2.5) or not road_clear(x, z, 0.3):
 			continue
 		var gy := ground(x, z)
-		if gy > 40.0:
+		if gy > tree_max_h:
 			continue
 		if absf(ground(x + 2.0, z) - ground(x - 2.0, z)) > 2.2 or absf(ground(x, z + 2.0) - ground(x, z - 2.0)) > 2.2:
 			continue
@@ -1668,15 +1733,28 @@ func _setup_navigation(bake: bool) -> void:
 	var have := not bake
 	if have:
 		for i in nav_tiles.size():
-			if not ResourceLoader.exists("%s/%d.res" % [dir, i]):
+			if not ResourceLoader.exists("%s/%d.res" % [dir, i]) and not _nav_has_split(dir, i):
 				have = false
 				break
 	if have:
+		var split_now := "--navsplit" in OS.get_cmdline_user_args()
 		for i in nav_tiles.size():
-			var region := NavigationRegion3D.new()
-			region.navigation_mesh = load("%s/%d.res" % [dir, i])
-			add_child(region)
+			if _nav_has_split(dir, i):
+				for k in NAV_SPLIT * NAV_SPLIT:
+					var fn := "%s/%d_%d.res" % [dir, i, k]
+					if ResourceLoader.exists(fn):
+						_add_nav_region(load(fn))
+				continue
+			var nm: NavigationMesh = load("%s/%d.res" % [dir, i])
+			if split_now:
+				# -- --navsplit: разрезать старые куски без перепечки (геометрия та же)
+				_nav_save_split(nm, nav_tiles[i], dir, i)
+				DirAccess.remove_absolute(ProjectSettings.globalize_path("%s/%d.res" % [dir, i]))
+			for sub in _nav_split(nm, nav_tiles[i]):
+				_add_nav_region(sub)
 		nav_ready = true
+		if "--navtest" in OS.get_cmdline_user_args():
+			_nav_selftest()
 		return
 	if not bake:
 		push_warning("нет навигации %s — пеку на лету (запустите -- --bake)" % map_key)
@@ -1693,22 +1771,288 @@ func _setup_navigation(bake: bool) -> void:
 		nm.border_size = NAV_BORDER
 		NavigationServer3D.bake_from_source_geometry_data(nm, src)
 		nm.filter_baking_aabb = AABB()
-		# вершины на сетку: края соседних кусков совпадают точно
-		var verts := nm.vertices
-		for k in verts.size():
-			verts[k] = verts[k].snappedf(0.025)
-		nm.vertices = verts
+		_nav_clean(nm)
 		polys += nm.get_polygon_count()
 		if bake:
-			ResourceSaver.save(nm, "%s/%d.res" % [dir, i], ResourceSaver.FLAG_COMPRESS)
-		var region := NavigationRegion3D.new()
-		region.navigation_mesh = nm
-		add_child(region)
+			_nav_save_split(nm, nav_tiles[i], dir, i)
+		for sub in _nav_split(nm, nav_tiles[i]):
+			_add_nav_region(sub)
 		if i % 4 == 3:
 			progress.emit("Навигация %d%%" % (100 * (i + 1) / nav_tiles.size()))
 			await get_tree().process_frame
 	print("navmesh %s: %d кусков, %d полигонов" % [map_key, nav_tiles.size(), polys])
 	nav_ready = true
+	if "--navtest" in OS.get_cmdline_user_args():
+		_nav_selftest()
+
+
+## Каждый кусок навигации режется на NAV_SPLIT x NAV_SPLIT регионов (по центру полигона; общие рёбра — те же
+## вершины, сервер их сшивает). Зачем: запрос пути ищет ближайший полигон к началу и концу перебором полигонов
+## всех включённых регионов, а Enemy.nav_path включает только регионы рядом с отрезком — чем мельче регионы,
+## тем дешевле запрос (Долина: 16 регионов → 256, короткий путь ~5 мс → <0.3 мс на ПК).
+const NAV_SPLIT := 4
+
+
+func _nav_has_split(dir: String, i: int) -> bool:
+	for k in NAV_SPLIT * NAV_SPLIT:
+		if ResourceLoader.exists("%s/%d_%d.res" % [dir, i, k]):
+			return true
+	return false
+
+
+func _add_nav_region(nm: NavigationMesh) -> void:
+	var region := NavigationRegion3D.new()
+	region.navigation_mesh = nm
+	add_child(region)
+
+
+func _nav_save_split(nm: NavigationMesh, tile: AABB, dir: String, i: int) -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	for k in NAV_SPLIT * NAV_SPLIT:
+		var old := "%s/%d_%d.res" % [dir, i, k]
+		if FileAccess.file_exists(old):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(old))
+	var subs := _nav_split(nm, tile, true)
+	for k in subs.size():
+		var sub: NavigationMesh = subs[k]
+		if sub.get_polygon_count() > 0:
+			ResourceSaver.save(sub, "%s/%d_%d.res" % [dir, i, k], ResourceSaver.FLAG_COMPRESS)
+
+
+## keep_empty = true: ровно NAV_SPLIT² сеток (индекс = номер клетки), иначе только непустые.
+func _nav_split(nm: NavigationMesh, tile: AABB, keep_empty := false) -> Array[NavigationMesh]:
+	var verts := nm.vertices
+	var n := NAV_SPLIT
+	var cw := tile.size.x / n
+	var ch := tile.size.z / n
+	var cell_polys: Array = []
+	for k in n * n:
+		cell_polys.append([])
+	for pi in nm.get_polygon_count():
+		var pl := nm.get_polygon(pi)
+		var c := Vector3.ZERO
+		for v in pl:
+			c += verts[v]
+		c /= float(pl.size())
+		var cx := clampi(int((c.x - tile.position.x) / cw), 0, n - 1)
+		var cz := clampi(int((c.z - tile.position.z) / ch), 0, n - 1)
+		(cell_polys[cz * n + cx] as Array).append(pl)
+	var out: Array[NavigationMesh] = []
+	for k in n * n:
+		var list: Array = cell_polys[k]
+		if list.is_empty() and not keep_empty:
+			continue
+		var sub := NavigationMesh.new()
+		sub.cell_size = nm.cell_size
+		sub.cell_height = nm.cell_height
+		sub.agent_radius = nm.agent_radius
+		sub.agent_height = nm.agent_height
+		sub.agent_max_climb = nm.agent_max_climb
+		sub.agent_max_slope = nm.agent_max_slope
+		var remap := {}
+		var sv := PackedVector3Array()
+		var new_polys: Array[PackedInt32Array] = []
+		for pl in list:
+			var np := PackedInt32Array()
+			np.resize((pl as PackedInt32Array).size())
+			for j in (pl as PackedInt32Array).size():
+				var v: int = pl[j]
+				var r: int = remap.get(v, -1)
+				if r < 0:
+					r = sv.size()
+					remap[v] = r
+					sv.append(verts[v])
+				np[j] = r
+			new_polys.append(np)
+		sub.vertices = sv
+		for np in new_polys:
+			sub.add_polygon(np)
+		out.append(sub)
+	return out
+
+
+## Вершины на сетку (края соседних кусков совпадают точно) и чистка вырожденных полигонов:
+## после привязки к сетке Recast-полигоны схлопываются в «шипы» (ребро a-b-a), и сервер навигации
+## ругается «More than 2 edges tried to occupy the same map rasterization space».
+func _nav_clean(nm: NavigationMesh) -> void:
+	var src := nm.vertices
+	var verts := PackedVector3Array()
+	var index := {}
+	var remap := PackedInt32Array()
+	remap.resize(src.size())
+	for k in src.size():
+		var v: Vector3 = src[k].snappedf(0.025)
+		var key := Vector3i((v / 0.025).round())
+		if not index.has(key):
+			index[key] = verts.size()
+			verts.append(v)
+		remap[k] = index[key]
+	var polys: Array[PackedInt32Array] = []
+	for p in nm.get_polygon_count():
+		var ids: Array[int] = []
+		for i in nm.get_polygon(p):
+			var id: int = remap[i]
+			if ids.is_empty() or ids[ids.size() - 1] != id:
+				ids.append(id)
+		if ids.size() > 1 and ids[0] == ids[ids.size() - 1]:
+			ids.pop_back()
+		# убрать шипы: вершина, у которой соседи совпадают
+		var changed := true
+		while changed and ids.size() >= 3:
+			changed = false
+			for k in ids.size():
+				if ids[(k + ids.size() - 1) % ids.size()] == ids[(k + 1) % ids.size()]:
+					ids.remove_at(k)
+					changed = true
+					break
+		if ids.size() < 3:
+			continue
+		var area := 0.0
+		for k in ids.size():
+			var a: Vector3 = verts[ids[k]]
+			var b: Vector3 = verts[ids[(k + 1) % ids.size()]]
+			area += a.x * b.z - b.x * a.z
+		if absf(area) < 0.01:
+			continue
+		polys.append(PackedInt32Array(ids))
+	_nav_drop_overlaps(verts, polys)
+	nm.clear()
+	nm.vertices = verts
+	for pl in polys:
+		nm.add_polygon(pl)
+
+
+## Перекрывающиеся полигоны (ребро занято больше чем двумя или двумя в одном направлении): из конфликтующих
+## убираем самый мелкий — остальные покрывают то же место, а сервер перестаёт сообщать об ошибках рёбер.
+func _nav_drop_overlaps(verts: PackedVector3Array, polys: Array[PackedInt32Array]) -> void:
+	for _pass in 4:
+		var use := {}
+		for pi in polys.size():
+			var pl := polys[pi]
+			for k in pl.size():
+				var a := pl[k]
+				var b := pl[(k + 1) % pl.size()]
+				var key := Vector2i(mini(a, b), maxi(a, b))
+				if not use.has(key):
+					use[key] = []
+				use[key].append([pi, a < b])
+		var drop := {}
+		for key in use:
+			var l: Array = use[key]
+			var bad := l.size() > 2
+			if l.size() == 2 and l[0][1] == l[1][1]:
+				bad = true
+			if not bad:
+				continue
+			var worst := -1
+			var worst_area := INF
+			for e in l:
+				if drop.has(e[0]):
+					worst = -2
+					break
+				var pl := polys[e[0]]
+				var area := 0.0
+				for k in pl.size():
+					var va := verts[pl[k]]
+					var vb := verts[pl[(k + 1) % pl.size()]]
+					area += va.x * vb.z - vb.x * va.z
+				area = absf(area)
+				if area < worst_area:
+					worst_area = area
+					worst = e[0]
+			if worst >= 0:
+				drop[worst] = true
+		if drop.is_empty():
+			return
+		var keep: Array[PackedInt32Array] = []
+		for pi in polys.size():
+			if not drop.has(pi):
+				keep.append(polys[pi])
+		polys.assign(keep)
+
+
+## `-- --navbench` (можно --headless): число полигонов и время запросов пути — короткие/длинные/недостижимые,
+## старым способом (map_get_path) и с ограничением поиска (Enemy.nav_path).
+func nav_bench() -> void:
+	var map := get_world_3d().navigation_map
+	for i in 600:
+		await get_tree().physics_frame
+		if NavigationServer3D.map_get_iteration_id(map) > 0 and NavigationServer3D.map_get_closest_point(map, spawn_point) != Vector3.ZERO:
+			break
+	for i in 10:
+		await get_tree().physics_frame
+	var polys := 0
+	for r in NavigationServer3D.map_get_regions(map):
+		var rn: Node = instance_from_id(NavigationServer3D.region_get_owner_id(r)) if NavigationServer3D.region_get_owner_id(r) != 0 else null
+		if rn is NavigationRegion3D:
+			polys += (rn as NavigationRegion3D).navigation_mesh.get_polygon_count()
+	print("NAVBENCH %s: регионов %d, полигонов %d" % [map_key, NavigationServer3D.map_get_regions(map).size(), polys])
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 7
+	var pts := PackedVector3Array()
+	for i in 400:
+		var x := rng.randf_range(nav_aabb.position.x + 20.0, nav_aabb.end.x - 20.0)
+		var z := rng.randf_range(nav_aabb.position.z + 20.0, nav_aabb.end.z - 20.0)
+		pts.append(NavigationServer3D.map_get_closest_point(map, Vector3(x, ground(x, z), z)))
+	for mode in ["кор", "сред", "длин", "мимо"]:
+		for lim in [false, true]:
+			var t := 0
+			var n := 0
+			var worst := 0
+			for i in 120:
+				var a := pts[i]
+				var b: Vector3
+				match mode:
+					"кор": b = a + Vector3(rng.randf_range(-12, 12), 0, rng.randf_range(-12, 12))
+					"сред": b = a + Vector3(rng.randf_range(-60, 60), 0, rng.randf_range(-60, 60))
+					"длин": b = pts[i + 200]
+					_: b = a + Vector3(rng.randf_range(-40, 40), 25.0, rng.randf_range(-40, 40))  # над землёй — недостижимо
+				var t0 := Time.get_ticks_usec()
+				var path: PackedVector3Array = Enemy.nav_path(map, a, b) if lim else NavigationServer3D.map_get_path(map, a, b, true)
+				var dt := Time.get_ticks_usec() - t0
+				t += dt
+				worst = maxi(worst, dt)
+				n += 1 if path.size() >= 2 else 0
+			print("NAVBENCH %s %s: среднее %.2f мс, худшее %.2f мс, найдено %d/120" % [mode, "огранич" if lim else "старый", t / 120000.0, worst / 1000.0, n])
+
+
+## `-- --navtest`: путь между центрами соседних кусков (через границу) — проверка, что куски сшиты.
+func _nav_selftest() -> void:
+	var map := get_world_3d().navigation_map
+	for _f in 1500:
+		await get_tree().physics_frame
+		if NavigationServer3D.map_get_iteration_id(map) > 0 and NavigationServer3D.map_get_closest_point(map, nav_tiles[0].get_center()) != Vector3.ZERO:
+			break
+	print("NAVTEST синхронизация: итерация ", NavigationServer3D.map_get_iteration_id(map), " регионов ", NavigationServer3D.map_get_regions(map).size())
+	for _f in 10:
+		await get_tree().physics_frame
+	var cs: Array[Vector3] = []
+	for t in nav_tiles:
+		var c := t.get_center()
+		cs.append(NavigationServer3D.map_get_closest_point(map, Vector3(c.x, ground(c.x, c.z), c.z)))
+	var ok := 0
+	var fail := 0
+	# центр куска может оказаться на изолированной вершине/полке: такие точки (не доходят до точки появления) не считаем
+	var home := NavigationServer3D.map_get_closest_point(map, spawn_point)
+	var reach: Array[bool] = []
+	for i in nav_tiles.size():
+		var hp := NavigationServer3D.map_get_path(map, cs[i], home, true)
+		reach.append(hp.size() > 1 and hp[hp.size() - 1].distance_to(home) < 12.0)
+	var skipped := 0
+	for i in nav_tiles.size():
+		for j in range(i + 1, nav_tiles.size()):
+			if cs[i].distance_to(cs[j]) > chunk * cell * 1.1:
+				continue
+			if not reach[i] or not reach[j]:
+				skipped += 1
+				continue
+			var path := NavigationServer3D.map_get_path(map, cs[i], cs[j], true)
+			if path.size() > 1 and path[path.size() - 1].distance_to(cs[j]) < 12.0:  # допуск: центр куска мог попасть на крошечный островок
+				ok += 1
+			else:
+				fail += 1
+				print("NAVTEST нет пути ", i, " -> ", j, " ", cs[i], " -> ", cs[j], " конец пути ", path[path.size() - 1] if path.size() > 0 else Vector3.ZERO)
+	print("NAVTEST %s: путей через границы кусков ок %d, нет %d (пропущено из-за изолированных центров: %d)" % [map_key, ok, fail, skipped])
 
 
 # ------------------------------------------------------------------ случайная точка появления
@@ -1825,7 +2169,10 @@ func spawn_vehicles(parent: Node) -> void:
 
 ## Ставит машину на землю (по склону), если место свободно (иначе пробует сдвиги до jitter м). null — не влезла.
 func _place_vehicle(parent: Node, id: String, color: int, x: float, z: float, yaw: float, r: RandomNumberGenerator, jitter := 4.0) -> Vehicle:
-	var m: VehicleModel = load("res://assets/vehicles/%s.res" % id)
+	var m: VehicleModel = load("res://assets/vehicles/%s.res" % id) as VehicleModel
+	if m == null:
+		push_warning("Машина %s: модель не загрузилась, пропущена" % id)
+		return null
 	var bb := m.body_aabb
 	var space := get_world_3d().direct_space_state
 	for t in 6:

@@ -41,6 +41,11 @@ var pivot: Node3D
 var shape: CollisionShape3D
 var glint: MeshInstance3D
 var on_screen := true
+## Дальний солдат рисуется общим MultiMesh (FarCrowd): свой меш скрыт, поза не считается.
+var crowd := false
+var _posed := false
+var shadow_on := true
+var _lod_mis: Array[MeshInstance3D] = []
 
 var awareness := 0.0
 var alert := false
@@ -143,6 +148,7 @@ func _ready() -> void:
 			# тени рисуются только вблизи, дальнему упрощённому солдату тень не нужна
 			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		skel.add_child(mi)
+		_lod_mis.append(mi)
 		# без пути к скелету меш не деформируется (по умолчанию путь пустой) — солдаты стояли «статуями»
 		mi.skeleton = NodePath("..")
 		mi.skin = SoldierRig.skin(skel)
@@ -270,7 +276,7 @@ func hear(pos: Vector3, radius: float, investigate := true) -> void:
 	target_yaw = atan2(-(pos.x - global_position.x), -(pos.z - global_position.z))
 	if investigate and not hold and d < 90.0:
 		# осторожно, шагом, а не бегом
-		_go(last_known, 2.2)
+		_go(last_known, 2.2, true)
 	else:
 		# остальные — оборона на месте: пригнуться и смотреть в сторону звука
 		path = PackedVector3Array()
@@ -294,7 +300,7 @@ func _calm() -> void:
 	awareness = 0.3
 	want_crouch = false
 	if state == St.IDLE and not hold:
-		_go(home, 1.6)
+		_go(home, 1.6, true)
 	target_yaw = home_yaw
 
 
@@ -359,9 +365,9 @@ func _think_combat(dt: float) -> void:
 			var pushing: bool = Game.pushers.has(self)
 			var free_slot: bool = pushing or Game.pushers.size() < 2
 			if advance_count < 3 and free_slot and global_position.distance_to(last_known) > 4.0:
-				advance_count += 1
-				Game.pushers[self] = true
-				_go(last_known + Vector3(randf_range(-3, 3), 0, randf_range(-3, 3)), 4.2)
+				if _go(last_known + Vector3(randf_range(-3, 3), 0, randf_range(-3, 3)), 4.2):
+					advance_count += 1
+					Game.pushers[self] = true
 			elif free_slot:
 				Game.pushers.erase(self)
 				_go(last_known + Vector3(randf_range(-12, 12), 0, randf_range(-12, 12)), 2.6)
@@ -420,13 +426,92 @@ func _pick_cover() -> void:
 		cover_t = 0.8
 
 
-func _go(target: Vector3, spd: float) -> bool:
+## Запросы пути — главный пожиратель процессора в бою (замер 2.0: до 13 мс/кадр на ПК, одиночный запрос 7–25 мс,
+## на телефоне это пики физики 30–40 мс). Поэтому: не больше NAV_PER_TICK запросов на физический кадр на всех,
+## после неудачи пауза, а поиск ограничен по числу полигонов и дальности — недостижимая цель (игрок на крыше,
+## в машине, за обрывом) больше не перебирает всю сетку карты, а даёт путь к ближайшей достижимой точке.
+const NAV_PER_TICK := 2
+static var _nav_frame := -1
+static var _nav_left := 0
+static var _nav_q: NavigationPathQueryParameters3D
+static var _nav_r: NavigationPathQueryResult3D
+var _go_cool := 0.0
+
+
+## Путь по сетке навигации (используется и в --navbench). Сервер ищет ближайший полигон к началу и концу пути
+## перебором полигонов ВСЕХ включённых регионов (Долина — 134 тыс., ~5 мс на ПК на любой, даже 10-метровый путь),
+## поэтому для путей до NAV_NEAR м включаются только регионы (куски по ~80 м, Level.NAV_SPLIT) рядом с отрезком:
+## ~0.4 мс. Длинные пути (редкие) — по всей карте, иначе обход (серпантин Перевала) не найти.
+## Ограничения path_search_max_polygons/distance не используются: при срабатывании движок пишет ошибку
+## «It's not expect to not find the most reachable polygons», а длинному пути они не помогают.
+const NAV_NEAR := 120.0
+
+
+static func nav_path(map: RID, from: Vector3, to: Vector3) -> PackedVector3Array:
+	if _nav_q == null:
+		_nav_q = NavigationPathQueryParameters3D.new()
+		_nav_r = NavigationPathQueryResult3D.new()
+		# простые точки без метаданных — меньше работы и памяти
+		_nav_q.metadata_flags = NavigationPathQueryParameters3D.PATH_METADATA_INCLUDE_NONE
+	_nav_q.map = map
+	_nav_q.start_position = from
+	_nav_q.target_position = to
+	var dist := from.distance_to(to)
+	if dist <= NAV_NEAR:
+		_nav_q.included_regions = _regions_near(map, from, to, maxf(30.0, dist * 0.5))
+	else:
+		_nav_q.included_regions = []
+	NavigationServer3D.query_path(_nav_q, _nav_r)
+	return _nav_r.path
+
+
+static var _reg_iter := -1
+static var _reg_map := RID()
+static var _reg_rids: Array[RID] = []
+static var _reg_bounds: Array[AABB] = []
+
+
+static func _regions_near(map: RID, a: Vector3, b: Vector3, margin: float) -> Array[RID]:
+	var it := NavigationServer3D.map_get_iteration_id(map)
+	if it != _reg_iter or map != _reg_map:
+		_reg_iter = it
+		_reg_map = map
+		_reg_rids.clear()
+		_reg_bounds.clear()
+		for r in NavigationServer3D.map_get_regions(map):
+			_reg_rids.append(r)
+			_reg_bounds.append(NavigationServer3D.region_get_bounds(r))
+	var box := AABB(a, Vector3.ZERO).expand(b).grow(margin)
+	box.position.y = -1.0e5
+	box.size.y = 2.0e5
+	var out: Array[RID] = []
+	for i in _reg_rids.size():
+		if _reg_bounds[i].intersects(box):
+			out.append(_reg_rids[i])
+	return out
+
+
+func _go(target: Vector3, spd: float, force := false) -> bool:
 	if hold or not Game.level.nav_ready:
 		return false
+	if _go_cool > 0.0 and not force:
+		return false
+	var f := Engine.get_physics_frames()
+	if f != _nav_frame:
+		_nav_frame = f
+		_nav_left = NAV_PER_TICK
+	if _nav_left <= 0 and not force:
+		# лимит на этот кадр исчерпан — попробуем при следующем «думании» (через 0.18–0.5 с)
+		return false
+	_nav_left -= 1
 	var map := get_world_3d().navigation_map
-	var pts := NavigationServer3D.map_get_path(map, global_position, target, true)
-	if pts.size() < 2:
+	var t0 := Time.get_ticks_usec()
+	var pts := nav_path(map, global_position, target)
+	Prof.add(Prof.NAV, Time.get_ticks_usec() - t0)
+	if pts.size() < 2 or pts[pts.size() - 1].distance_squared_to(global_position) < 0.36:
 		path = PackedVector3Array()
+		# цель недостижима — не долбить сервер навигации каждые 0.18 с
+		_go_cool = randf_range(1.2, 2.2)
 		return false
 	path = pts
 	path_i = 1
@@ -497,21 +582,68 @@ func _shoot() -> void:
 func _physics_process(delta: float) -> void:
 	if state == St.DEAD:
 		return
+	var t0 := Time.get_ticks_usec()
+	_phys(delta)
+	Prof.add(Prof.AI, Time.get_ticks_usec() - t0)
+
+
+## Прореживание по дистанции (замер 2.0: ~125 ботов Долины — половина времени скриптов в бою):
+## дальше KIN_D от игрока бот идёт по пути без move_and_slide (кинематически, высота — по пути/рельефу);
+## не в бою дальше THIN_D обновляется раз в 2 физических кадра, дальше 150 м — раз в 4 (накопленный dt).
+const KIN_D := 45.0
+const THIN_D := 60.0
+var _kin := false
+var _tick_acc := 0.0
+
+
+func _phys(delta: float) -> void:
 	var p: Player = Game.player
 	if p == null:
 		return
+	var d2 := global_position.distance_squared_to(p.global_position)
+	if state != St.COMBAT and d2 > THIN_D * THIN_D:
+		_tick_acc += delta
+		var every := 4 if d2 > 22500.0 else 2
+		if (Engine.get_physics_frames() + _pose_phase) % every != 0:
+			return
+		delta = _tick_acc
+	_tick_acc = 0.0
+	# гистерезис, чтобы бот на границе не переключался туда-сюда
+	var kin := d2 > (KIN_D - 3.0) * (KIN_D - 3.0) if _kin else d2 > (KIN_D + 3.0) * (KIN_D + 3.0)
+	if kin != _kin:
+		_kin = kin
+		if not kin:
+			# вернулся в зону физики: пусть move_and_slide найдёт пол
+			settle = maxi(settle, 6)
+			velocity.y = 0.0
 	think_t -= delta
 	if think_t <= 0.0:
-		var far: bool = state != St.COMBAT and global_position.distance_to(p.global_position) > 170.0
+		var far: bool = state != St.COMBAT and d2 > 28900.0  # 170 м
+		_far = state != St.COMBAT and d2 > 22500.0
 		var interval := 0.5 if far else 0.18
 		think_t = interval
+		var t0 := Time.get_ticks_usec()
 		_perceive(interval)
+		Prof.add(Prof.SEE, Time.get_ticks_usec() - t0)
 		_think(interval)
 	suppress_t = maxf(0.0, suppress_t - delta)
+	_go_cool = maxf(0.0, _go_cool - delta)
 	react_t = maxf(0.0, react_t - delta)
 	if state == St.COMBAT:
 		_fire_logic(delta)
+	elif _far and path.is_empty() and settle <= 0 and absf(velocity.x) + absf(velocity.z) < 0.02:
+		# дальний бот стоит на месте (не в тревоге): без физики движения, только поворот
+		_turn(delta)
+		return
 	_move(delta, p)
+
+
+func _turn(delta: float) -> void:
+	if absf(angle_difference(yaw, target_yaw)) < 0.0005:
+		return
+	yaw = lerp_angle(yaw, target_yaw, minf(1.0, delta * 7.0))
+	# поворот узла двигает скелет и оба меша (обновление в сервере отрисовки) — только когда угол изменился
+	pivot.rotation.y = yaw
 
 
 func _move(delta: float, p: Player) -> void:
@@ -530,30 +662,53 @@ func _move(delta: float, p: Player) -> void:
 			moving = true
 			if not (state == St.COMBAT and sees):
 				target_yaw = atan2(-dir.x, -dir.z)
-			stuck_t += delta
-			if stuck_t > 1.5:
-				if global_position.distance_to(stuck_pos) < 0.4:
-					path = PackedVector3Array()
-				stuck_t = 0.0
-				stuck_pos = global_position
+			if not _kin:
+				stuck_t += delta
+				if stuck_t > 1.5:
+					if global_position.distance_to(stuck_pos) < 0.4:
+						path = PackedVector3Array()
+					stuck_t = 0.0
+					stuck_pos = global_position
 	if not moving:
 		velocity.x = move_toward(velocity.x, 0.0, 25.0 * delta)
 		velocity.z = move_toward(velocity.z, 0.0, 25.0 * delta)
-	if is_on_floor():
-		velocity.y = 0.0
+	if _kin:
+		if moving:
+			_move_kin(delta)
 	else:
-		velocity.y -= 12.0 * delta
-	if moving or settle > 0 or not is_on_floor() or absf(velocity.x) + absf(velocity.z) > 0.02:
-		move_and_slide()
-		settle -= 1
+		if is_on_floor():
+			velocity.y = 0.0
+		else:
+			velocity.y -= 12.0 * delta
+		if moving or settle > 0 or not is_on_floor() or absf(velocity.x) + absf(velocity.z) > 0.02:
+			var t0 := Time.get_ticks_usec()
+			move_and_slide()
+			Prof.add(Prof.MOVE, Time.get_ticks_usec() - t0)
+			settle -= 1
 	aim_pitch = 0.0
 	if state == St.COMBAT and sees:
 		var tp: Vector3 = p.aim_point()
 		var d := tp - eye_pos()
 		target_yaw = atan2(-d.x, -d.z)
 		aim_pitch = atan2(d.y, Vector2(d.x, d.z).length())
-	yaw = lerp_angle(yaw, target_yaw, minf(1.0, delta * 7.0))
-	pivot.rotation.y = yaw
+	_turn(delta)
+
+
+## Шаг без физики (дальний бот): путь с сетки навигации уже обходит стены, столкновения вдали не нужны.
+## Высота: на открытой земле — по рельефу (Level.ground), на постройках (путь заметно выше рельефа) — по пути.
+func _move_kin(delta: float) -> void:
+	velocity.y = 0.0
+	var np := global_position + Vector3(velocity.x, 0.0, velocity.z) * delta
+	var a := path[maxi(0, path_i - 1)]
+	var b := path[path_i]
+	var ab := Vector2(b.x - a.x, b.z - a.z)
+	var t := 0.0
+	if ab.length_squared() > 0.0001:
+		t = clampf(Vector2(np.x - a.x, np.z - a.z).dot(ab) / ab.length_squared(), 0.0, 1.0)
+	var py := lerpf(a.y, b.y, t)
+	var gy: float = Game.level.ground(np.x, np.z)
+	np.y = gy if py - gy < 1.0 else py
+	global_position = np
 
 
 # ------------------------------------------------------------------ урон
@@ -628,6 +783,12 @@ func _die(dir: Vector3) -> void:
 
 # ------------------------------------------------------------------ анимация
 func _process(delta: float) -> void:
+	var t0 := Time.get_ticks_usec()
+	_anim(delta)
+	Prof.add(Prof.POSE, Time.get_ticks_usec() - t0)
+
+
+func _anim(delta: float) -> void:
 	if state == St.DEAD:
 		if dead_t < 1.0:
 			dead_t += delta
@@ -642,6 +803,13 @@ func _process(delta: float) -> void:
 				set_process(false)
 				set_physics_process(false)
 		return
+	if _far and state != St.COMBAT:
+		# дальше 150 м, не в тревоге: визуальная часть раз в 3 кадра (накопленный dt)
+		_far_acc += delta
+		if (Engine.get_process_frames() + _pose_phase) % 3 != 0:
+			return
+		delta = _far_acc
+		_far_acc = 0.0
 	mark_t = maxf(0.0, mark_t - delta)
 	crouch = move_toward(crouch, 1.0 if want_crouch else 0.0, delta * 4.5)
 	var cap := shape.shape as CapsuleShape3D
@@ -654,7 +822,7 @@ func _process(delta: float) -> void:
 		if glint.visible:
 			var s := 0.6 + 0.4 * sin(Time.get_ticks_msec() * 0.02)
 			glint.scale = Vector3(s, s, s)
-	if on_screen and not Game.no_pose:
+	if on_screen and not Game.no_pose and not crowd:
 		# анимация скелета в GDScript дорогая для слабого процессора: дальних солдат обновляем реже
 		_pose_acc += delta
 		var step := 1
@@ -668,10 +836,22 @@ func _process(delta: float) -> void:
 
 
 var _pose_acc := 0.0
+var _far := false  # дальше 150 м и не в бою: прореженная обработка
+var _far_acc := 0.0
 var _pose_phase := randi() % 4
 
 
+func set_crowd(on: bool) -> void:
+	crowd = on
+	for mi in _lod_mis:
+		mi.visible = not on
+	if not on:
+		_pose_acc = 0.0
+		_pose(0.0)
+
+
 func _pose(delta: float, limp := 0.0) -> void:
+	_posed = true
 	var sp := Vector2(velocity.x, velocity.z).length()
 	var mv := clampf(sp / 0.6, 0.0, 1.0) * (1.0 - limp)
 	var prev_c := cos(gait)
@@ -681,7 +861,10 @@ func _pose(delta: float, limp := 0.0) -> void:
 	var co := cos(gait)
 	# шаг — в момент постановки пятки (нога в крайнем положении)
 	if mv > 0.5 and prev_c * co < 0.0 and Game.player and global_position.distance_to(Game.player.global_position) < 28.0:
-		Sfx.step(false, global_position, -12.0)
+		var sq := PhysicsRayQueryParameters3D.create(global_position + Vector3(0, 0.3, 0), global_position - Vector3(0, 0.5, 0), Game.L_WORLD)
+		var sh := get_world_3d().direct_space_state.intersect_ray(sq)
+		var surf: String = str(sh.collider.get_meta("surf", "dirt")) if not sh.is_empty() else "dirt"
+		Sfx.step(surf != "dirt", global_position, -12.0, false, surf)
 	var run := clampf(sp / 4.4, 0.0, 1.0)
 	var c := crouch
 	# размах бедра из скорости и частоты: длина шага = скорость / шагов в секунду — ступни не «скользят»

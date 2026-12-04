@@ -6,10 +6,10 @@ signal changed
 const PATH := "user://settings.cfg"
 const OVERRIDE := "user://override.cfg"
 
-const VERSION := 5
+const VERSION := 6
 const PRESETS := [
-	{"name": "Низкое", "scale": 0.9, "shadows": 1, "aa": 1, "glow": false, "normal_maps": false, "veg": 0, "ssao": false, "draw": 0.8, "lod": 3.0},
-	{"name": "Среднее", "scale": 1.0, "shadows": 2, "aa": 1, "glow": false, "normal_maps": true, "veg": 1, "ssao": false, "draw": 0.9, "lod": 2.0},
+	{"name": "Низкое", "scale": 0.9, "shadows": 1, "aa": 1, "glow": false, "normal_maps": false, "veg": 0, "ssao": false, "draw": 0.8, "lod": 6.0},
+	{"name": "Среднее", "scale": 1.0, "shadows": 2, "aa": 1, "glow": false, "normal_maps": true, "veg": 1, "ssao": false, "draw": 0.9, "lod": 3.5},
 	{"name": "Высокое", "scale": 1.0, "shadows": 3, "aa": 1, "glow": true, "normal_maps": true, "veg": 2, "ssao": false, "draw": 1.0, "lod": 1.0},
 	{"name": "Ультра", "scale": 1.0, "shadows": 4, "aa": 1, "glow": true, "normal_maps": true, "veg": 2, "ssao": true, "draw": 1.0, "lod": 1.0},
 ]
@@ -22,7 +22,7 @@ const MAX_H := [720, 864, 1080, 0]
 const SHADOW_SIZE := [0, 1024, 2048, 2048, 4096]
 ## Тени только вблизи: каждый слой теней заново рисует всё, что в него попало, а на слабом телефоне
 ## упор именно в число вызовов отрисовки. Дальше этой границы — только затенение у земли (цвет вершин).
-const SHADOW_DIST := [0.0, 25.0, 40.0, 60.0, 120.0]
+const SHADOW_DIST := [0.0, 28.0, 45.0, 80.0, 130.0]
 
 var is_mobile := false
 var touch_ui := false
@@ -32,7 +32,7 @@ var gpu_name := ""
 var data := {
 	"quality": 2, "scale": 1.0, "shadows": 3, "aa": 1, "glow": true, "normal_maps": true,
 	"veg": 2, "ssao": false, "draw": 1.0, "lod": 1.0,
-	"dyn_res": false, "fps_cap": 0, "show_fps": false,
+	"dyn_res": false, "fps_cap": 0, "show_fps": false, "send_logs": true,
 	"sens": 1.0, "ads_sens": 0.75, "invert_y": false, "gyro": false, "aim_assist": true,
 	"auto_fire": false, "left_fire": true, "toggle_ads": true, "vibration": true,
 	"fov": 75.0, "volume": 0.9, "difficulty": 1, "renderer": "auto",
@@ -79,6 +79,11 @@ func _enter_tree() -> void:
 		if int(data.ver) < 5:
 			# новые пресеты рендерят чётче (низкое 0.9, среднее 1.0) — не ниже значения своего пресета
 			data.scale = maxf(float(data.scale), float(PRESETS[clampi(int(data.quality), 0, 3)].scale))
+		if int(data.ver) < 6:
+			# журнал 2.0: 300–500 тыс. треугольников даже на низком — агрессивнее LOD моделей на низком/среднем
+			var ql := clampi(int(data.quality), 0, 3)
+			if ql <= 1 and float(data.lod) < float(PRESETS[ql].lod):
+				data.lod = PRESETS[ql].lod
 		if int(data.ver) < 4:
 			# MSAA на Mali (GLES3) течёт ~0.8 МБ за кадр (тест памяти 1.6) — заменён своим FXAA
 			data.aa = 1
@@ -167,7 +172,8 @@ func apply() -> void:
 	_ensure_fxaa()
 	vp.mesh_lod_threshold = data.lod
 	if "anisotropic_filtering_level" in vp:
-		vp.set("anisotropic_filtering_level", clampi(data.quality + 2, 2, 4))
+		# анизотропия на Mali-G52 дорогая (каждая выборка рельефа — до 16 текселей): низкое 2x, среднее 4x, высокое 8x, ультра 16x
+		vp.set("anisotropic_filtering_level", clampi(int(data.quality) + 1, 1, 4))
 	# резче текстуры вдали (особенно при масштабе рендера ниже 100%)
 	vp.texture_mipmap_bias = -0.6 if dyn_scale < 0.95 else -0.3
 	var sh: int = clampi(data.shadows, 0, 4)

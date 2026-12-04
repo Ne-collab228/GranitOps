@@ -138,6 +138,8 @@ func begin(target: Control, f: Font) -> void:
 	_lines.clear()
 	_prims.clear()
 	_texts.clear()
+	_texts_static.clear()
+	static_mode = false
 
 
 func ready() -> bool:
@@ -255,7 +257,45 @@ func icon(id: String, ctr: Vector2, r: float, col: Color) -> void:
 
 
 func text(pos: Vector2, s: String, size: int, col: Color, align := HORIZONTAL_ALIGNMENT_LEFT, width := -1.0) -> void:
+	if static_mode and is_msdf(font) and not no_glyph_sort:
+		_texts_static.append([pos, s, size, col, align, width])
+		return
 	_texts.append([pos, s, size, col, align, width])
+
+
+## «Неподвижный» текст (список задач, здоровье, боезапас, сообщения): пишется в отдельный дочерний элемент холста,
+## который перезаписывается только когда набор надписей изменился (сравнение по хэшу). Отрисовка глифа — два
+## вызова TextServer (обводка + заливка), ~2.5 мкс на ПК, а глифов в HUD ~300: перерисовка каждый кадр стоила
+## ~2 мс на ПК (замер 2.0), на телефоне ~10 мс. Элемент — потомок холста: рисуется после его команд (поверх).
+var static_mode := false
+var _texts_static: Array = []
+var _static_ci := RID()
+var _static_hash := 0
+
+
+## Холст не рисует HUD в этом кадре (ранний выход до begin) — убрать неподвижный текст.
+func clear_static() -> void:
+	if _static_ci.is_valid() and _static_hash != 0:
+		RenderingServer.canvas_item_clear(_static_ci)
+	_static_hash = 0
+
+
+func _flush_static() -> void:
+	var h := _texts_static.hash() if not _texts_static.is_empty() else 0
+	if h == _static_hash:
+		return
+	_static_hash = h
+	if not _static_ci.is_valid():
+		_static_ci = RenderingServer.canvas_item_create()
+		RenderingServer.canvas_item_set_parent(_static_ci, c.get_canvas_item())
+	RenderingServer.canvas_item_clear(_static_ci)
+	if h != 0:
+		_flush_glyphs(_texts_static, _static_ci)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and _static_ci.is_valid():
+		RenderingServer.free_rid(_static_ci)
 
 
 func flush() -> void:
@@ -274,6 +314,16 @@ func flush() -> void:
 	# обводки всех надписей, затем сами надписи: у MSDF-шрифта одна текстура — один вызов;
 	# у обычного каждый размер — своя текстура, поэтому группируем по размеру
 	var msdf := is_msdf(font)
+	if msdf and not no_glyph_sort:
+		_flush_static()
+		_texts_static.clear()
+	if msdf and not _texts.is_empty() and not no_glyph_sort:
+		_flush_glyphs(_texts, c.get_canvas_item())
+		_quads.clear()
+		_lines.clear()
+		_prims.clear()
+		_texts.clear()
+		return
 	var order := _texts
 	if not msdf:
 		order = _texts.duplicate()
@@ -288,3 +338,117 @@ func flush() -> void:
 	_lines.clear()
 	_prims.clear()
 	_texts.clear()
+
+
+## MSDF-глифы лежат в кэше шрифта на нескольких страницах-текстурах (512 px: ~36 глифов, а кириллица списка задач,
+## латиница и цифры — около сотни). draw_string рисует глифы строки по порядку, и каждая смена страницы рвёт пакет:
+## список задач стоил ~40 вызовов отрисовки. Здесь строки раскладываются на глифы (TextLine, кэш) и выводятся
+## сгруппированными по странице: сначала все обводки, потом вся заливка — 2 вызова на страницу.
+static var no_glyph_sort := "--noglyphsort" in OS.get_cmdline_user_args()
+static var _lines_cache := {}
+
+
+## Раскладка строки на глифы, посчитанная один раз (замер 2.0: разбор shaped_text_get_glyphs — массив словарей
+## на каждую строку каждый кадр — и поиск страницы каждого глифа стоили ~1 мс на ПК, ~6–8 мс на телефоне).
+class Laid:
+	var width := 0.0
+	var frids: Array[RID] = []
+	var sizes := PackedInt32Array()
+	var offs := PackedVector2Array()  # от начала строки (с учётом advance)
+	var gids := PackedInt32Array()
+	var pages := PackedInt32Array()   # ключ страницы текстуры глифа (rid шрифта + индекс текстуры)
+
+
+static func _laid(s: String, size: int, f: Font) -> Laid:
+	var key := "%d|%s" % [size, s]
+	var l: Laid = _lines_cache.get(key)
+	if l != null:
+		return l
+	if _lines_cache.size() > 400:
+		# вытесняем самые старые 100 (словарь хранит порядок вставки), а не весь кэш — без рывка
+		var old: Array = _lines_cache.keys().slice(0, 100)
+		for k in old:
+			_lines_cache.erase(k)
+	var ts := TextServerManager.get_primary_interface()
+	var tl := TextLine.new()
+	tl.add_string(s, f, size)
+	l = Laid.new()
+	l.width = tl.get_line_width()
+	var pen := 0.0
+	var ok := true
+	for g in ts.shaped_text_get_glyphs(tl.get_rid()):
+		var gi: int = g["index"]
+		var frid: RID = g["font_rid"]
+		var adv: float = g["advance"]
+		var rep: int = g.get("repeat", 1)
+		for r in rep:
+			if gi != 0 and frid.is_valid():
+				var fs: int = g["font_size"]
+				l.frids.append(frid)
+				l.sizes.append(fs)
+				l.offs.append(Vector2(pen, 0.0) + (g["offset"] as Vector2))
+				l.gids.append(gi)
+				var page := ts.font_get_glyph_texture_idx(frid, Vector2i(fs, 0), gi)
+				if page < 0:
+					ok = false
+				l.pages.append(frid.get_id() * 64 + page)
+			pen += adv
+	if ok:
+		# глиф ещё не в текстуре кэша (страница неизвестна) — не запоминаем, разложим заново в следующем кадре
+		_lines_cache[key] = l
+	return l
+
+
+# Глифы кадра — плоские массивы (переиспользуются; обращение к своим полям дешевле, чем к полям других объектов)
+var _g_frid: Array[RID] = []
+var _g_size := PackedInt32Array()
+var _g_pos := PackedVector2Array()
+var _g_gid := PackedInt32Array()
+var _g_col := PackedColorArray()
+var _g_page := PackedInt32Array()
+var _g_pages := PackedInt32Array()
+
+
+func _flush_glyphs(texts: Array, ci: RID) -> void:
+	var ts := TextServerManager.get_primary_interface()
+	_g_frid.clear()
+	_g_size.clear()
+	_g_pos.clear()
+	_g_gid.clear()
+	_g_col.clear()
+	_g_page.clear()
+	_g_pages.clear()
+	for t in texts:
+		var size: int = t[2]
+		var col: Color = t[3]
+		var align: int = t[4]
+		var width: float = t[5]
+		var l := _laid(t[1], size, font)
+		var pen := Vector2(t[0])
+		if width > 0.0 and align != HORIZONTAL_ALIGNMENT_LEFT:
+			pen.x += (width - l.width) * (0.5 if align == HORIZONTAL_ALIGNMENT_CENTER else 1.0)
+		var n := l.gids.size()
+		if n == 0:
+			continue
+		_g_frid.append_array(l.frids)
+		_g_size.append_array(l.sizes)
+		_g_gid.append_array(l.gids)
+		_g_page.append_array(l.pages)
+		var offs := l.offs
+		for i in n:
+			_g_pos.append(pen + offs[i])
+			_g_col.append(col)
+		for pk in l.pages:
+			if not _g_pages.has(pk):
+				_g_pages.append(pk)
+	var total := _g_gid.size()
+	var single := _g_pages.size() <= 1
+	# все обводки, затем все заливки; внутри — по страницам текстуры (обычно одна-две), чтобы не рвать пакет
+	for pk in _g_pages:
+		for i in total:
+			if single or _g_page[i] == pk:
+				ts.font_draw_glyph_outline(_g_frid[i], ci, _g_size[i], 8, _g_pos[i], _g_gid[i], Color(0, 0, 0, 0.75 * _g_col[i].a))
+	for pk in _g_pages:
+		for i in total:
+			if single or _g_page[i] == pk:
+				ts.font_draw_glyph(_g_frid[i], ci, _g_size[i], _g_pos[i], _g_gid[i], _g_col[i])

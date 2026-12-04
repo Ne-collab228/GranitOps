@@ -144,6 +144,12 @@ func show_message(text: String, time := 3.5) -> void:
 
 
 func _process(delta: float) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_tick(delta)
+	Prof.add(Prof.HUD, Time.get_ticks_usec() - t0_)
+
+
+func _tick(delta: float) -> void:
 	hit_t = maxf(0.0, hit_t - delta)
 	dmg_flash = maxf(0.0, dmg_flash - delta * 1.6)
 	message_t = maxf(0.0, message_t - delta)
@@ -185,6 +191,8 @@ func _process(delta: float) -> void:
 
 
 func text(c: Control, pos: Vector2, s: String, size: int, col: Color, align := HORIZONTAL_ALIGNMENT_LEFT, width := -1.0) -> void:
+	if _dbg_hide.has("text"):
+		return
 	if c == canvas:
 		ub.text(pos, s, size, col, align, width)
 		return
@@ -193,6 +201,15 @@ func text(c: Control, pos: Vector2, s: String, size: int, col: Color, align := H
 
 
 var ub := UiBatch.new()
+## Отладка замера (-- --bench --hudhide=list,marks,text): скрыть части интерфейса боя.
+var _dbg_hide := _hud_hide_arg()
+
+
+static func _hud_hide_arg() -> PackedStringArray:
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--hudhide="):
+			return a.substr(10).split(",")
+	return PackedStringArray()
 
 
 ## Отладка (-- --play --mapshot [--touch]): снимки интерфейса навигации и замер вызовов отрисовки.
@@ -299,6 +316,23 @@ func _goal_marks(c: Control, p: Player, mis: Mission) -> void:
 			placed.append(at)
 			for i in 2:
 				ub.draw_circle(at + dir * (22.0 + i * 9.0), 4.0 - i * 1.4, Color(col, 0.9))
+		else:
+			# метки в одном направлении: стопка по вертикали с линией-выноской к объекту
+			for off in [0.0, -46.0, 46.0, -92.0, 92.0, -138.0, 138.0]:
+				var cand2 := sp + Vector2(0, off)
+				if cand2.y < 100.0 or cand2.y > sz.y - 90.0:
+					continue
+				var clash2 := false
+				for q in placed:
+					if (q as Vector2).distance_to(cand2) < 42.0:
+						clash2 = true
+				if not clash2:
+					at = cand2
+					break
+			placed.append(at)
+			if at.distance_to(sp) > 1.0:
+				ub.draw_line(sp, at, Color(col, 0.7), 1.5)
+				ub.draw_circle(sp, 3.0, Color(col, 0.9))
 		ub.draw_circle(at, 14.0, Color(0, 0, 0, 0.55))
 		ub.draw_arc(at, 14.0, 0.0, TAU, 24, col, 2.0)
 		text(c, at + Vector2(-20, 6), MapView.label_of(g), 16, Color(1, 1, 1, 0.97), HORIZONTAL_ALIGNMENT_CENTER, 40.0)
@@ -306,8 +340,15 @@ func _goal_marks(c: Control, p: Player, mis: Mission) -> void:
 
 
 func draw_hud(c: Control) -> void:
+	var t0_ := Time.get_ticks_usec()
+	_draw_hud_timed(c)
+	Prof.add(Prof.HUD, Time.get_ticks_usec() - t0_)
+
+
+func _draw_hud_timed(c: Control) -> void:
 	var p: Player = Game.player
 	if p == null or not Game.playing and not p.dead:
+		ub.clear_static()
 		return
 	ub.begin(c, font)
 	_draw_hud(c, p)
@@ -463,8 +504,11 @@ func _draw_hud(c: Control, p: Player) -> void:
 	# --- задачи и метки целей
 	var mis: Mission = Game.mission
 	if mis:
-		_goal_list(c, p, mis)
-		if not map.open:
+		if not _dbg_hide.has("list"):
+			ub.static_mode = true
+			_goal_list(c, p, mis)
+			ub.static_mode = false
+		if not map.open and not _dbg_hide.has("marks"):
 			_goal_marks(c, p, mis)
 		for o in mis.objectives:
 			var done: bool = o.done
@@ -492,7 +536,8 @@ func _draw_hud(c: Control, p: Player) -> void:
 		if w.reserve[w.cur] <= int(d.mag):
 			text(c, Vector2(ax2 - 50.0, cy + 72.0), "патроны %d м" % int(ta.length()), 12, blue, HORIZONTAL_ALIGNMENT_CENTER, 100.0)
 
-	# --- здоровье, броня, боезапас (низ по центру)
+	# --- здоровье, броня, боезапас (низ по центру), подсказки и сообщения: надписи меняются редко — неподвижный слой
+	ub.static_mode = true
 	var by := sz.y - 34.0
 	var bx := ctr.x - 250.0
 	ub.draw_rect(Rect2(bx, by, 170.0, 10.0), Color(0, 0, 0, 0.45))
@@ -527,7 +572,8 @@ func _draw_hud(c: Control, p: Player) -> void:
 			ub.draw_rect(Rect2(ctr.x - 90.0, sz.y * 0.64 + 12.0, 180.0, 6.0), Color(0, 0, 0, 0.5))
 			ub.draw_rect(Rect2(ctr.x - 90.0, sz.y * 0.64 + 12.0, 180.0 * prompt_progress, 6.0), sand)
 	if message_t > 0.0:
-		var mc2 := Color(1, 0.93, 0.7, clampf(message_t, 0.0, 1.0))
+		# прозрачность ступеньками: надпись в неподвижном слое перезаписывается только при смене ступеньки
+		var mc2 := Color(1, 0.93, 0.7, snappedf(clampf(message_t, 0.0, 1.0), 0.125))
 		text(c, Vector2(ctr.x - 400.0, 128.0), message, 20, mc2, HORIZONTAL_ALIGNMENT_CENTER, 800.0)
 	if Settings.data.show_fps:
 		text(c, Vector2(22, sz.y - 14.0), "%d FPS · %d%%" % [Engine.get_frames_per_second(), int(Settings.dyn_scale * 100.0)], 12, white)
